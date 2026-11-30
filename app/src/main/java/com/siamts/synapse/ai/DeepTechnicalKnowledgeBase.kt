@@ -50,6 +50,10 @@ object DeepTechnicalKnowledgeBase {
             q.contains("1 line") || q.contains("one line") || q.contains("in short") || q.contains("shortly") ||
             q.contains("briefly") || q.contains("crisp definition") || q.contains("only def") ||
             q.contains("short definition") || q.contains("quick definition") ||
+            q.contains("give it shortly") || q.contains("dont give in big paras") || q.contains("don't give in big paras") ||
+            q.contains("no big paras") || q.contains("in 2 lines") || q.contains("2 lines") ||
+            q.contains("make it short") || q.contains("make it shorter") || q.contains("simple words") ||
+            q.contains("in simple words") || q.contains("tldr") ||
             (q.startsWith("i want") && q.contains("definition") && !q.contains("example")) ||
             (q.contains("definition") && q.contains("only")) -> {
                 IntentModifier.DEFINITION_ONLY
@@ -150,6 +154,21 @@ object DeepTechnicalKnowledgeBase {
         }
 
         // 4. Disambiguation Guardrails (Negative Penalties):
+        // Disambiguation for SQL Joins:
+        // Common words like "right", "left", "add", "join" alone MUST NOT trigger SQL Joins unless "sql", "database", or explicit join phrase is present.
+        if (entry.id.contains("sql_join") || entry.topic.contains("Joins")) {
+            val hasExplicitSqlContext = cleanQuery.contains("sql") || cleanQuery.contains("database") || cleanQuery.contains("table") || cleanQuery.contains("query")
+            val hasExplicitJoinType = cleanQuery.contains("inner join") || cleanQuery.contains("left join") || cleanQuery.contains("right join") || cleanQuery.contains("cross join") || cleanQuery.contains("full join") || cleanQuery.contains("anti join") || cleanQuery.contains("join mechanics")
+            if (!hasExplicitSqlContext && !hasExplicitJoinType) {
+                return 0.0
+            }
+            if (cleanQuery.contains("right now") || cleanQuery.contains("all right") || cleanQuery.contains("right here") || cleanQuery.contains("add subject") || cleanQuery.contains("join class") || cleanQuery.contains("join meeting")) {
+                if (!hasExplicitJoinType && !cleanQuery.contains("join table")) {
+                    return 0.0
+                }
+            }
+        }
+
         // Prevent generic "query" or "database" from hitting Android Room unless "android" or "room" is present
         if (entry.id == "android_room" && !cleanQuery.contains("room") && !cleanQuery.contains("android")) {
             score -= 200.0
@@ -205,10 +224,10 @@ object DeepTechnicalKnowledgeBase {
             }
 
             IntentModifier.STANDARD -> {
-                // Structured Definition + Key Points + Practical Code/SQL Example
+                // Structured Definition + Key Points + Practical Code/SQL Example (Deduplicated bullets)
                 LocalAiResponse(
-                    paragraph1 = "* **Concept & Definition** (${entry.subject} · ${entry.topic})\n${entry.crispDefinition}\n\n* **Real-Life Analogy & Principles:**\n${entry.keyPoints}",
-                    paragraph2 = "* **Core Principle & Formula:**\n${entry.keyPoints}\n\n* **Practical Example & Code Snippet:**\n${entry.codeExample}\n\n* **Placement Interview Tip & Takeaway:**\nHigh-yield placement interview topic: master syntax invariants, algorithmic time/space bounds, and real-world failure modes.",
+                    paragraph1 = "* **Concept & Definition** (${entry.subject} · ${entry.topic})\n${entry.crispDefinition}\n\n* **Core Principles & Architecture:**\n${entry.keyPoints}",
+                    paragraph2 = "* **Practical Example & Code Snippet:**\n${entry.codeExample}\n\n* **Placement Interview Tip & Takeaway:**\nHigh-yield placement interview topic: master syntax invariants, algorithmic time/space bounds, and real-world failure modes.",
                     matchedSubject = entry.subject,
                     matchedChapter = entry.chapter,
                     matchedTopic = entry.topic,

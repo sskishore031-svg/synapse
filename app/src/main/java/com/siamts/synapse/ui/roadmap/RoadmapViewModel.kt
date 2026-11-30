@@ -36,6 +36,7 @@ class RoadmapViewModel(
     val uiState: StateFlow<RoadmapUiState> = _uiState.asStateFlow()
 
     private var progressJob: Job? = null
+    private var backendSyncJob: Job? = null
     private var lastLoadedChaptersData: SubjectChaptersData? = null
     private var lastTargetId: Int = 1
     private var lastNormTrack: String = TrackMapping.TRACK_PYTHON
@@ -73,7 +74,8 @@ class RoadmapViewModel(
         startProgressObservation(targetId, normTrack)
 
         // 3. Background sync with backend
-        scope.launch {
+        backendSyncJob?.cancel()
+        backendSyncJob = scope.launch {
             val user = sessionManager?.getSessionUser()
             val userId = user?.id ?: 1
             val userEmail = user?.email ?: "student@synapse.ai"
@@ -84,6 +86,8 @@ class RoadmapViewModel(
                 userId = userId,
                 email = userEmail
             )
+
+            if (targetId != lastTargetId) return@launch
 
             val response = result.getOrNull()
             if (response?.data != null && response.data.chapters.isNotEmpty()) {

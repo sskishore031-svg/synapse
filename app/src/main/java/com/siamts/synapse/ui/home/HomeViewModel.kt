@@ -39,22 +39,14 @@ class HomeViewModel(
             val manager = sessionManager ?: SessionManager.getInstanceOrNull()
             val userId = (manager?.getSessionUser()?.id ?: 1).toString()
             try {
+                // Only backfill for the actual logged-in user — never double-write to userId "1"
                 com.siamts.synapse.data.local.SynapseDatabase.backfillQuizProgressFromQuizRecords(userId)
-                if (userId != "1") {
-                    com.siamts.synapse.data.local.SynapseDatabase.backfillQuizProgressFromQuizRecords("1")
-                }
             } catch (_: Throwable) {}
 
             progressDao.observeProgressForUser(userId).collect { progressList ->
-                val combinedList = if (userId != "1") {
-                    (progressList + progressDao.getProgressForUser("1")).distinctBy {
-                        "${com.siamts.synapse.data.local.TrackMapping.normalizeTrackId(it.trackId)}_${it.chapterIndex}"
-                    }
-                } else progressList
-
                 val totalTopics = 20
                 // Two-stage completion credits: conceptDone = +0.5 credit (+10%), quizDone = +0.5 credit (+10%)
-                val totalCredits = combinedList.sumOf { (if (it.conceptDone || it.lessonCompleted) 0.5 else 0.0) + (if (it.quizDone || it.quizCompleted) 0.5 else 0.0) }
+                val totalCredits = progressList.sumOf { (if (it.conceptDone || it.lessonCompleted) 0.5 else 0.0) + (if (it.quizDone || it.quizCompleted) 0.5 else 0.0) }
                 val overallPercent = ((totalCredits / totalTopics.toDouble()) * 100.0).toInt().coerceIn(0, 100)
                 val distinctTopicsDone = totalCredits.toInt().coerceAtMost(totalTopics)
 
@@ -69,16 +61,46 @@ class HomeViewModel(
         }
     }
 
+    private var lastObservedUserId: Int = -1
+
     private fun observeUserSession() {
         val manager = sessionManager ?: SessionManager.getInstanceOrNull() ?: return
         viewModelScope.launch {
             manager.sessionStateFlow.collect { sessionState ->
                 if (sessionState is com.siamts.synapse.data.local.AuthSessionState.Authenticated) {
                     val realName = sessionState.user.name.takeIf { it.isNotBlank() } ?: "Kishore"
+                    val newUserId = sessionState.user.id
                     _uiState.update { current ->
                         current.copy(
                             userName = realName,
                             profilePhotoUri = sessionState.user.photoUrl
+                        )
+                    }
+                    // If the userId changed (account switch), reload all stats for the new user
+                    if (newUserId != lastObservedUserId && newUserId > 0) {
+                        lastObservedUserId = newUserId
+                        // Reset stats to 0 immediately so there's no stale data visible
+                        _uiState.update { current ->
+                            current.copy(
+                                overallProgress = 0,
+                                topicsDone = 0,
+                                quizScore = 0,
+                                studyStreakDays = 0,
+                                quizzesAttempted = 0
+                            )
+                        }
+                        loadLocalStats()
+                    }
+                } else if (sessionState is com.siamts.synapse.data.local.AuthSessionState.Unauthenticated) {
+                    lastObservedUserId = -1
+                    _uiState.update { current ->
+                        current.copy(
+                            overallProgress = 0,
+                            topicsDone = 0,
+                            quizScore = 0,
+                            studyStreakDays = 0,
+                            quizzesAttempted = 0,
+                            userName = ""
                         )
                     }
                 }
@@ -92,17 +114,16 @@ class HomeViewModel(
             val user = manager?.getSessionUser()
             val userName = user?.name?.takeIf { it.isNotBlank() } ?: _uiState.value.userName.ifBlank { "Kishore" }
 
-            val studySessions = try { com.siamts.synapse.data.local.QuizLocalDatabase.getStudySessionDao().getAllSessions() } catch (_: Throwable) { emptyList() }
+            // Strictly filter study sessions by current user
+            val studySessions = try {
+                com.siamts.synapse.data.local.QuizLocalDatabase.getStudySessionDao().getAllSessions()
+            } catch (_: Throwable) { emptyList() }
             val quizRecords = try { quizDao.getAllRecords() } catch (_: Throwable) { emptyList() }
-            val chapters = try { chapterDao.getAllChapters() } catch (_: Throwable) { emptyList() }
             val userIdStr = (user?.id ?: 1).toString()
+            // Strict per-user progress only — never merge with userId "1" for other accounts
             val progressList = try {
                 val dao = com.siamts.synapse.data.local.SynapseDatabase.getLessonProgressDao()
-                if (userIdStr != "1") {
-                    (dao.getProgressForUser(userIdStr) + dao.getProgressForUser("1")).distinctBy {
-                        "${com.siamts.synapse.data.local.TrackMapping.normalizeTrackId(it.trackId)}_${it.chapterIndex}"
-                    }
-                } else dao.getProgressForUser(userIdStr)
+                dao.getProgressForUser(userIdStr)
             } catch (_: Throwable) { emptyList() }
 
             val totalCredits = progressList.sumOf { (if (it.conceptDone || it.lessonCompleted) 0.5 else 0.0) + (if (it.quizDone || it.quizCompleted) 0.5 else 0.0) }

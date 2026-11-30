@@ -2,6 +2,13 @@ package com.siamts.synapse.data.model
 
 import com.google.gson.annotations.SerializedName
 
+data class AiChatMessageHistoryDto(
+    @SerializedName("role")
+    val role: String,
+    @SerializedName("content")
+    val content: String
+)
+
 data class AiTutorRequest(
     @SerializedName("question")
     val question: String,
@@ -14,7 +21,11 @@ data class AiTutorRequest(
     @SerializedName("use_emojis")
     val useEmojis: Boolean? = null,
     @SerializedName("consecutive_unclear")
-    val consecutiveUnclear: Int? = null
+    val consecutiveUnclear: Int? = null,
+    @SerializedName("history")
+    val history: List<AiChatMessageHistoryDto>? = null,
+    @SerializedName("available_subjects")
+    val availableSubjects: List<String>? = null
 )
 
 data class AiTutorResponse(

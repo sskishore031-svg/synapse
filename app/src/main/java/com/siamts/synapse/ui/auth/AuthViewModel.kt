@@ -253,11 +253,16 @@ class AuthViewModel(
 
     /**
      * Clears user session and resets UI state upon logout.
+     * Also wipes in-memory caches so the next user starts fresh.
      */
     fun logout(onLoggedOut: () -> Unit = {}) {
         viewModelScope.launch {
             val manager = sessionManager ?: SessionManager.getInstanceOrNull()
             manager?.clearSession()
+            // Wipe the in-memory progress/quiz/session caches immediately on logout
+            try {
+                com.siamts.synapse.data.local.QuizLocalDatabase.getInstanceOrNull()?.clearInMemoryProgressCache()
+            } catch (_: Throwable) {}
             _uiState.value = AuthUiState()
             onLoggedOut()
         }

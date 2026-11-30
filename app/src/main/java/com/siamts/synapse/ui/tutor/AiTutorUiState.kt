@@ -31,7 +31,17 @@ data class ChatMessage(
     val quizSubject: String? = null,
     val quizMistakes: List<String> = emptyList(),
     val isQuizScoreSaved: Boolean = false,
+    val isQuizLauncherCard: Boolean = false,
+    val quickActionChips: List<QuizLauncherChip> = emptyList(),
     val timestamp: Long = System.currentTimeMillis()
+)
+
+data class QuizLauncherChip(
+    val id: String,
+    val label: String,
+    val icon: String = "",
+    val subjectId: String? = null,
+    val isMixed: Boolean = false
 )
 
 data class InChatQuizAnswer(
@@ -64,7 +74,10 @@ sealed class AiUiAction {
     data class NavigateToSubject(val subjectId: String, val subjectName: String? = null) : AiUiAction()
     data object NavigateToNotes : AiUiAction()
     data object NavigateToProfile : AiUiAction()
+    data object NavigateToSettings : AiUiAction()
     data object NavigateToProgress : AiUiAction()
+    data object NavigateToMistakeVault : AiUiAction()
+    data object NavigateToNotifications : AiUiAction()
     data class ShowProgressSummary(val topicsDone: Int, val avgScore: Int, val streak: Int) : AiUiAction()
 }
 
@@ -84,9 +97,9 @@ data class AiTutorUiState(
     val isGenerating: Boolean = false,
     val currentlySpeakingMessageId: String? = null,
     val activeQuizSession: InChatQuizSession? = null,
-    val isHistorySheetVisible: Boolean = false,
-    val chatSessions: List<ChatSessionEntity> = emptyList(),
     val currentSessionId: String = "",
+    val chatSessions: List<ChatSessionEntity> = emptyList(),
+    val isHistorySheetVisible: Boolean = false,
     val isHoldRecording: Boolean = false,
     val isRecordingLocked: Boolean = false,
     val recordingDurationSeconds: Int = 0,

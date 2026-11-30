@@ -17,6 +17,7 @@ import com.siamts.synapse.data.local.NoteEntity
 import com.siamts.synapse.data.local.QuizRecordEntity
 import com.siamts.synapse.data.local.SessionManager
 import com.siamts.synapse.data.local.SynapseDatabase
+import com.siamts.synapse.data.model.AiChatMessageHistoryDto
 import com.siamts.synapse.data.model.ProfileUpdateRequest
 import com.siamts.synapse.data.model.QuizQuestionDto
 import com.siamts.synapse.data.repository.AiTutorRepository
@@ -88,6 +89,31 @@ class AiTutorViewModel(
 
     init {
         loadHistory()
+        observeAccountSwitch()
+    }
+
+    /**
+     * Observes the active session flow. Whenever the userId changes (account switch),
+     * reset the ViewModel state and reload history for the new user.
+     */
+    private fun observeAccountSwitch() {
+        val manager = sessionManager ?: SessionManager.getInstanceOrNull() ?: return
+        scope.launch {
+            manager.sessionStateFlow.collect { sessionState ->
+                val newUserId = when (sessionState) {
+                    is com.siamts.synapse.data.local.AuthSessionState.Authenticated -> sessionState.user.id
+                    else -> 0
+                }
+                if (newUserId > 0 && newUserId != currentUserId) {
+                    // Account switched — clear all in-memory chat state and reload for new user
+                    currentUserId = newUserId
+                    currentSessionId = UUID.randomUUID().toString()
+                    _uiState.update { AiTutorUiState() }
+                    localAiEngine.resetContext()
+                    loadHistory()
+                }
+            }
+        }
     }
 
     fun loadHistory() {
@@ -513,9 +539,8 @@ class AiTutorViewModel(
             return
         }
 
-        // B. In-Chat Interactive 10-Question Quiz Command (Stay inside chat)
-        if (isQuizActionQuery(query)) {
-            startInChatQuiz(query)
+        // B. Interactive Quiz Launcher, Negation Switch & Subject Direct Launch
+        if (handleQuizIntent(query)) {
             return
         }
 
@@ -749,14 +774,51 @@ class AiTutorViewModel(
                     try {
                         val user = sessionManager?.getSessionUser()
                         val email = user?.email ?: "student@synapse.ai"
-                        repository.askQuestion(question = query, userId = currentUserId, email = email)
+                        val historyList = _uiState.value.messages
+                            .filter { !it.isSavedNoteCard && it.text.isNotBlank() && it.id != aiMessageId }
+                            .takeLast(6)
+                            .map {
+                                AiChatMessageHistoryDto(
+                                    role = if (it.isUser) "user" else "assistant",
+                                    content = it.text + if (!it.paragraph2.isNullOrBlank()) "\n" + it.paragraph2 else ""
+                                )
+                            }
+                        val activeSubjectsList: List<String> = try {
+                            val coreTracks = listOf(
+                                "Python & Coding Logic",
+                                "SQL & Database Management",
+                                "AI & Emerging Technologies",
+                                "Quantitative & Logical Aptitude",
+                                "Data Structures & Algorithms",
+                                "Java & Object-Oriented Programming",
+                                "Operating Systems & Computer Networks",
+                                "Android Development & Mobile Architecture"
+                            )
+                            val custom = com.siamts.synapse.data.repository.SubjectCatalogRepository.getInstanceOrNull()
+                                ?.getAddedSubjects()?.map { it.name }?.filter { it !in coreTracks } ?: emptyList()
+                            coreTracks + custom
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                        repository.askQuestion(
+                            question = query,
+                            userId = currentUserId,
+                            email = email,
+                            history = historyList,
+                            availableSubjects = activeSubjectsList
+                        )
                     } catch (_: Exception) {}
                     return@launch
                 }
             }
 
-            if (lastTopic.isNotBlank()) {
-                localAiEngine.recordLastTopic(lastTopic, lastTrack, lastResponseText)
+            val priorAiMsg = _uiState.value.messages.lastOrNull { !it.isUser && !it.isSavedNoteCard && it.id != aiMessageId && it.text.isNotBlank() }
+            val effectiveTopic = lastTopic.ifBlank { priorAiMsg?.matchedTopic.orEmpty() }
+            val effectiveResponseText = lastResponseText.ifBlank {
+                priorAiMsg?.let { it.text + if (!it.paragraph2.isNullOrBlank()) "\n" + it.paragraph2 else "" }.orEmpty()
+            }
+            if (effectiveTopic.isNotBlank() || effectiveResponseText.isNotBlank()) {
+                localAiEngine.recordLastTopic(effectiveTopic, lastTrack, effectiveResponseText)
             }
 
             localAiEngine.streamResponse(query, delayPerWordMs = 15L).collect { streamEvent ->
@@ -811,9 +873,12 @@ class AiTutorViewModel(
                             if (it.id == aiMessageId) completedAiMessage else it
                         }
 
+                        val fullAiText = localResponse.paragraph1 + if (localResponse.paragraph2.isNotBlank()) "\n" + localResponse.paragraph2 else ""
                         if (!localResponse.matchedTopic.isNullOrBlank()) {
                             lastTopic = localResponse.matchedTopic
-                            lastResponseText = localResponse.paragraph1 + if (localResponse.paragraph2.isNotBlank()) "\n" + localResponse.paragraph2 else ""
+                        }
+                        if (fullAiText.isNotBlank()) {
+                            lastResponseText = fullAiText
                         }
                         if (!localResponse.matchedSubject.isNullOrBlank()) {
                             lastTrack = localResponse.matchedSubject
@@ -855,11 +920,37 @@ class AiTutorViewModel(
                         chatStorage?.saveMessages(currentUserId, finalizedMessages)
                         persistCurrentSession(finalizedMessages)
 
-                        // Async remote sync
+                        // Async remote sync with multi-turn history
                         try {
                             val user = sessionManager?.getSessionUser()
                             val email = user?.email ?: "student@synapse.ai"
-                            repository.askQuestion(
+                            val historyList = _uiState.value.messages
+                                .filter { !it.isSavedNoteCard && it.text.isNotBlank() && it.id != aiMessageId }
+                                .takeLast(6)
+                                .map {
+                                    AiChatMessageHistoryDto(
+                                        role = if (it.isUser) "user" else "assistant",
+                                        content = it.text + if (!it.paragraph2.isNullOrBlank()) "\n" + it.paragraph2 else ""
+                                    )
+                                }
+                            val activeSubjectsList: List<String> = try {
+                                val coreTracks = listOf(
+                                    "Python & Coding Logic",
+                                    "SQL & Database Management",
+                                    "AI & Emerging Technologies",
+                                    "Quantitative & Logical Aptitude",
+                                    "Data Structures & Algorithms",
+                                    "Java & Object-Oriented Programming",
+                                    "Operating Systems & Computer Networks",
+                                    "Android Development & Mobile Architecture"
+                                )
+                                val custom = com.siamts.synapse.data.repository.SubjectCatalogRepository.getInstanceOrNull()
+                                    ?.getAddedSubjects()?.map { it.name }?.filter { it !in coreTracks } ?: emptyList()
+                                coreTracks + custom
+                            } catch (_: Exception) {
+                                emptyList()
+                            }
+                            val remoteResult = repository.askQuestion(
                                 question = query,
                                 userId = currentUserId,
                                 email = email,
@@ -867,8 +958,37 @@ class AiTutorViewModel(
                                 includeFormulas = localAiEngine.includeFormulas,
                                 includeExamples = localAiEngine.includeExamples,
                                 useEmojis = localAiEngine.useEmojis,
-                                consecutiveUnclear = localAiEngine.consecutiveUnclearCount
+                                consecutiveUnclear = localAiEngine.consecutiveUnclearCount,
+                                history = historyList,
+                                availableSubjects = activeSubjectsList
                             )
+                            remoteResult.onSuccess { remoteResp ->
+                                val answer = remoteResp.data?.answer?.trim().orEmpty()
+                                val p1 = remoteResp.data?.paragraph1?.trim().orEmpty()
+                                val p2 = remoteResp.data?.paragraph2?.trim().orEmpty()
+                                val remoteText = if (p1.isNotBlank()) p1 else answer
+                                if (remoteText.isNotBlank()) {
+                                    val updatedWithRemote = _uiState.value.messages.map { msg ->
+                                        if (msg.id == aiMessageId) {
+                                            msg.copy(
+                                                text = remoteText,
+                                                paragraph2 = p2.ifBlank { null }
+                                            )
+                                        } else msg
+                                    }
+                                    _uiState.update {
+                                        it.copy(
+                                            messages = updatedWithRemote,
+                                            aiAnswerParagraph1 = remoteText,
+                                            aiAnswerParagraph2 = p2,
+                                            aiThoughtStatus = "✨ SYNAPSE AI · ${remoteResp.data?.tutorName ?: "Online LLM"}"
+                                        )
+                                    }
+                                    chatStorage?.saveMessages(currentUserId, updatedWithRemote)
+                                    persistCurrentSession(updatedWithRemote)
+                                    lastResponseText = remoteText + if (p2.isNotBlank()) "\n$p2" else ""
+                                }
+                            }
                         } catch (_: Exception) {
                             // Local fallback handled on-device
                         }
@@ -1101,8 +1221,216 @@ class AiTutorViewModel(
         return null
     }
 
-    private fun startInChatQuiz(query: String) {
-        val (subId, subName) = resolveSubjectFromQuery(query)
+    fun onSelectQuizLauncherChip(chip: QuizLauncherChip) {
+        val subName = when (chip.subjectId) {
+            "MIXED" -> "Mixed Quiz"
+            "101" -> "Python & Coding Logic"
+            "102" -> "SQL & Database Management"
+            "103" -> "AI & Modern Tech Concepts"
+            "104" -> "Aptitude & Interview Prep"
+            "105" -> "Data Structures & Algorithms"
+            "106" -> "Java & OOPs Mastery"
+            "107" -> "OS & Computer Networks"
+            "108" -> "Android & App Architecture"
+            else -> chip.label
+        }
+        val userMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            senderName = "You",
+            text = if (chip.isMixed) "Start Mixed Quiz" else "Start ${chip.label} Quiz",
+            timeAgo = "Just now",
+            isUser = true
+        )
+        val botMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            senderName = "SYNAPSE AI",
+            text = if (chip.isMixed) {
+                "🔀 Launching **Mixed Quiz (Completed Lessons)** now! Generating 10 adaptive questions from your mastered chapters..."
+            } else {
+                "🎯 Launching **$subName Quiz** now! Best of luck!"
+            },
+            timeAgo = "Just now",
+            isUser = false,
+            actionCommand = "START_QUIZ"
+        )
+        val newMessages = _uiState.value.messages + userMsg + botMsg
+        _uiState.update {
+            it.copy(
+                messages = newMessages,
+                isGenerating = false,
+                aiThoughtStatus = "🎯 Launching $subName Quiz"
+            )
+        }
+        chatStorage?.saveMessages(currentUserId, newMessages)
+        persistCurrentSession(newMessages)
+
+        scope.launch {
+            _actionEvent.emit(AiUiAction.NavigateToQuiz(chip.subjectId, subName))
+        }
+    }
+
+    private fun handleQuizIntent(query: String): Boolean {
+        val lower = query.lowercase(Locale.ROOT).trim()
+
+        val subjectCatalog = listOf(
+            Triple("101", "Python & Coding Logic", listOf("python", "coding logic", "coding", "logic", "py")),
+            Triple("102", "SQL & Database Management", listOf("sql", "database", "dbms", "rdbms", "db", "query")),
+            Triple("103", "AI & Modern Tech Concepts", listOf("ai", "tech", "artificial intelligence", "modern tech", "genai", "llm", "machine learning", "ml")),
+            Triple("104", "Aptitude & Interview Prep", listOf("aptitude", "quant", "quantitative", "reasoning", "logical", "interview prep", "placement prep", "puzzle", "math")),
+            Triple("105", "Data Structures & Algorithms", listOf("dsa", "data structures", "algorithms")),
+            Triple("106", "Java & OOPs Mastery", listOf("java", "oops")),
+            Triple("107", "OS & Computer Networks", listOf("os", "cn", "operating system", "networks", "networking")),
+            Triple("108", "Android & App Architecture", listOf("android", "compose", "app dev"))
+        )
+
+        val lastBotMsg = _uiState.value.messages.lastOrNull { !it.isUser }
+        val followsQuizPrompt = lastBotMsg?.isQuizLauncherCard == true ||
+                lastBotMsg?.quickActionChips?.isNotEmpty() == true ||
+                lastBotMsg?.actionCommand == "START_QUIZ" ||
+                lastBotMsg?.actionCommand == "QUIZ_LAUNCHER"
+
+        val hasQuizKeyword = lower.contains("quiz") || lower.contains("test me") ||
+                lower.contains("practice test") || lower.contains("test my") ||
+                lower.contains("take a quiz") || lower.contains("start a quiz") ||
+                lower.contains("start quiz") || lower == "quiz" ||
+                lower.contains("10 questions") || lower.contains("mcq") ||
+                lower.contains("take test") || lower.contains("start test")
+
+        // 1. Check Negation & Subject Switch (e.g., "I don't want Python quiz, I want Aptitude")
+        val parsedNegation = localAiEngine.parseNegationIntent(query)
+        if (parsedNegation != null && (hasQuizKeyword || followsQuizPrompt || parsedNegation.isQuizIntent)) {
+            val positiveSubId = parsedNegation.positiveSubjectId
+            val positiveSubName = parsedNegation.positiveSubjectName
+            if (positiveSubId != null && positiveSubName != null) {
+                launchSubjectQuizDirectly(query, positiveSubId, positiveSubName, isSwitch = true)
+                return true
+            }
+        }
+
+        // 2. Check Explicit Subject Quiz Request (e.g. "start aptitude quiz", "python quiz", "take sql test")
+        if (hasQuizKeyword || followsQuizPrompt) {
+            // Check if user specifically requested Mixed Quiz
+            if (lower.contains("mixed") || lower.contains("completed lesson") || lower.contains("all subject")) {
+                launchMixedQuizDirectly(query)
+                return true
+            }
+
+            // Check if user named any of the 8 canonical subjects
+            for ((id, name, keywords) in subjectCatalog) {
+                val hasMatch = keywords.any { kw ->
+                    lower.contains(kw) && (parsedNegation == null || !parsedNegation.negatedSubjectIds.contains(id))
+                }
+                if (hasMatch) {
+                    launchSubjectQuizDirectly(query, id, name, isSwitch = false)
+                    return true
+                }
+            }
+        }
+
+        // 3. Generic Quiz Request without specific subject ("start a quiz", "take a quiz", "quiz me")
+        if (hasQuizKeyword) {
+            launchQuizSelectorCard(query)
+            return true
+        }
+
+        return false
+    }
+
+    private fun launchQuizSelectorCard(query: String) {
+        val userMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            senderName = "You",
+            text = query,
+            timeAgo = "Just now",
+            isUser = true
+        )
+        val chips = listOf(
+            QuizLauncherChip(
+                id = "mixed_completed",
+                label = "🔀 Mixed Quiz (Completed Lessons)",
+                icon = "🔀",
+                subjectId = "MIXED",
+                isMixed = true
+            ),
+            QuizLauncherChip(id = "sub_python", label = "Python", icon = "🐍", subjectId = "101"),
+            QuizLauncherChip(id = "sub_sql", label = "SQL", icon = "🗄️", subjectId = "102"),
+            QuizLauncherChip(id = "sub_ai", label = "AI & Tech", icon = "🤖", subjectId = "103"),
+            QuizLauncherChip(id = "sub_aptitude", label = "Aptitude", icon = "🧠", subjectId = "104"),
+            QuizLauncherChip(id = "sub_dsa", label = "DSA", icon = "⚡", subjectId = "105"),
+            QuizLauncherChip(id = "sub_java", label = "Java", icon = "☕", subjectId = "106"),
+            QuizLauncherChip(id = "sub_os", label = "OS & CN", icon = "🌐", subjectId = "107"),
+            QuizLauncherChip(id = "sub_android", label = "Android", icon = "📱", subjectId = "108")
+        )
+        val launcherMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            senderName = "SYNAPSE AI",
+            text = "Which quiz would you like to take? 🎯\n\nYou can challenge yourself with a **Mixed Quiz** based on lessons you've already completed, or pick any specific subject below to start practicing immediately:",
+            timeAgo = "Just now",
+            isUser = false,
+            isQuizLauncherCard = true,
+            quickActionChips = chips,
+            actionCommand = "QUIZ_LAUNCHER"
+        )
+        val newMessages = _uiState.value.messages + userMsg + launcherMsg
+        _uiState.update {
+            it.copy(
+                messages = newMessages,
+                userQuestion = query,
+                isGenerating = false,
+                aiThoughtStatus = "🎯 Select Quiz Subject"
+            )
+        }
+        chatStorage?.saveMessages(currentUserId, newMessages)
+        persistCurrentSession(newMessages)
+    }
+
+    private fun launchSubjectQuizDirectly(query: String, subjectId: String, subjectName: String, isSwitch: Boolean) {
+        startInChatQuiz(query, subjectId, subjectName)
+
+        scope.launch {
+            _actionEvent.emit(AiUiAction.NavigateToQuiz(subjectId, subjectName))
+        }
+    }
+
+    private fun launchMixedQuizDirectly(query: String) {
+        val userMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            senderName = "You",
+            text = query,
+            timeAgo = "Just now",
+            isUser = true
+        )
+        val botMsg = ChatMessage(
+            id = UUID.randomUUID().toString(),
+            senderName = "SYNAPSE AI",
+            text = "🔀 Launching **Mixed Quiz (Completed Lessons)** now! Generating 10 adaptive questions from your mastered chapters...",
+            timeAgo = "Just now",
+            isUser = false,
+            actionCommand = "START_QUIZ"
+        )
+        val newMessages = _uiState.value.messages + userMsg + botMsg
+        _uiState.update {
+            it.copy(
+                messages = newMessages,
+                userQuestion = query,
+                isGenerating = false,
+                aiThoughtStatus = "🔀 Launching Mixed Quiz"
+            )
+        }
+        chatStorage?.saveMessages(currentUserId, newMessages)
+        persistCurrentSession(newMessages)
+
+        scope.launch {
+            _actionEvent.emit(AiUiAction.NavigateToQuiz("MIXED", "Mixed Quiz (Completed Lessons)"))
+        }
+    }
+
+    private fun startInChatQuiz(query: String, explicitSubId: String? = null, explicitSubName: String? = null) {
+        val (subId, subName) = if (explicitSubId != null && explicitSubName != null) {
+            Pair(explicitSubId, explicitSubName)
+        } else {
+            resolveSubjectFromQuery(query)
+        }
         val subject = BaseCurriculumData.getSubjectById(subId)
             ?: BaseCurriculumData.subjects.firstOrNull { it.name.equals(subName, ignoreCase = true) }
             ?: BaseCurriculumData.subjects.firstOrNull()
@@ -1609,56 +1937,67 @@ class AiTutorViewModel(
     }
 
     private fun handleNavigationCommand(query: String): Boolean {
-        val lower = query.lowercase(Locale.ROOT).trim()
-        val cleanLower = lower.replace(Regex("[^a-z0-9 ]"), " ").trim()
+        val route = com.siamts.synapse.ui.navigation.NavRoutes.parseNavigationRoute(query) ?: return false
 
         val action: AiUiAction
         val replyText: String
         val thoughtStatus: String
         val actionCmd: String
 
-        when {
-            cleanLower in listOf("home", "home screen", "open home", "open home screen", "go to home", "go to home screen", "navigate to home", "take me to home") ||
-            ((cleanLower.contains("open") || cleanLower.contains("go to") || cleanLower.contains("show")) && cleanLower.contains("home")) -> {
+        when (route) {
+            com.siamts.synapse.ui.navigation.NavRoutes.HOME -> {
                 action = AiUiAction.NavigateToHome
-                replyText = "🏠 Opening your **Home** screen now."
+                replyText = "🏠 Opening your **Home Screen**..."
                 thoughtStatus = "🏠 Navigating to Home Screen"
                 actionCmd = "NAVIGATE_HOME"
             }
-            cleanLower in listOf("learn", "learn screen", "open learn", "open learn screen", "go to learn", "go to learn screen", "tracks", "track catalog", "open track", "open tracks") ||
-            ((cleanLower.contains("open") || cleanLower.contains("go to") || cleanLower.contains("show")) && (cleanLower.contains("learn") || cleanLower.contains("tracks") || cleanLower.contains("catalog"))) -> {
+            com.siamts.synapse.ui.navigation.NavRoutes.LEARN -> {
                 action = AiUiAction.NavigateToLearn
-                replyText = "📖 Opening your **Learn** tracks catalog now."
+                replyText = "📖 Opening your **Learn** tracks catalog now..."
                 thoughtStatus = "📖 Navigating to Learn Screen"
                 actionCmd = "NAVIGATE_LEARN"
             }
-            cleanLower in listOf("quiz", "quiz screen", "quiz hub", "open quiz", "open quiz screen", "open quiz hub", "go to quiz", "go to quiz hub") ||
-            ((cleanLower.contains("open") || cleanLower.contains("go to")) && (cleanLower.contains("quiz hub") || cleanLower.contains("quiz screen") || (cleanLower.contains("quiz") && !cleanLower.contains("start") && !cleanLower.contains("take") && !cleanLower.contains("test") && !cleanLower.contains("practice")))) -> {
+            com.siamts.synapse.ui.navigation.NavRoutes.QUIZ_HUB -> {
                 action = AiUiAction.NavigateToQuiz(null, null)
-                replyText = "❓ Opening the **Quiz Hub** now."
+                replyText = "❓ Opening the **Quiz Hub** now..."
                 thoughtStatus = "❓ Navigating to Quiz Hub"
                 actionCmd = "NAVIGATE_QUIZ"
             }
-            cleanLower in listOf("notes", "notes screen", "saved notes", "open notes", "open notes screen", "go to notes", "go to notes screen", "view notes", "show notes", "show my notes") ||
-            ((cleanLower.contains("open") || cleanLower.contains("go to") || cleanLower.contains("view") || cleanLower.contains("show")) && cleanLower.contains("notes") && !isNoteSavingQuery(query)) -> {
+            com.siamts.synapse.ui.navigation.NavRoutes.MISTAKE_VAULT -> {
+                action = AiUiAction.NavigateToMistakeVault
+                replyText = "🎯 Opening your **Mistake Vault** now..."
+                thoughtStatus = "🎯 Navigating to Mistake Vault"
+                actionCmd = "NAVIGATE_MISTAKE_VAULT"
+            }
+            com.siamts.synapse.ui.navigation.NavRoutes.NOTES -> {
                 action = AiUiAction.NavigateToNotes
-                replyText = "📝 Opening your Saved Study Notes now."
-                thoughtStatus = "📝 Opening Notes"
+                replyText = "📝 Opening your **Saved Study Notes** now..."
+                thoughtStatus = "📝 Navigating to Notes"
                 actionCmd = "NAVIGATE_NOTES"
             }
-            cleanLower in listOf("profile", "profile screen", "my profile", "open profile", "open profile screen", "go to profile", "view profile", "profile and settings") ||
-            ((cleanLower.contains("open") || cleanLower.contains("go to") || cleanLower.contains("view")) && cleanLower.contains("profile")) -> {
+            com.siamts.synapse.ui.navigation.NavRoutes.PROFILE -> {
                 action = AiUiAction.NavigateToProfile
-                replyText = "👤 Opening your **Profile & Settings** now."
+                replyText = "👤 Opening your **Profile** now..."
                 thoughtStatus = "👤 Navigating to Profile"
                 actionCmd = "NAVIGATE_PROFILE"
             }
-            cleanLower in listOf("analytics", "progress", "analytics screen", "progress screen", "open analytics", "open progress", "go to analytics", "go to progress", "view analytics", "progress and analytics") ||
-            ((cleanLower.contains("open") || cleanLower.contains("go to") || cleanLower.contains("view") || cleanLower.contains("show")) && (cleanLower.contains("analytics") || cleanLower.contains("progress"))) -> {
+            com.siamts.synapse.ui.navigation.NavRoutes.SETTINGS -> {
+                action = AiUiAction.NavigateToSettings
+                replyText = "⚙️ Opening **Settings** now..."
+                thoughtStatus = "⚙️ Navigating to Settings"
+                actionCmd = "NAVIGATE_SETTINGS"
+            }
+            com.siamts.synapse.ui.navigation.NavRoutes.ANALYTICS -> {
                 action = AiUiAction.NavigateToProgress
-                replyText = "📊 Opening your **Progress & Analytics** dashboard now."
+                replyText = "📊 Opening your **Progress & Analytics** dashboard now..."
                 thoughtStatus = "📊 Navigating to Analytics"
                 actionCmd = "SHOW_PROGRESS"
+            }
+            com.siamts.synapse.ui.navigation.NavRoutes.NOTIFICATIONS -> {
+                action = AiUiAction.NavigateToNotifications
+                replyText = "🔔 Opening **Notifications Settings** now..."
+                thoughtStatus = "🔔 Navigating to Notifications"
+                actionCmd = "NAVIGATE_NOTIFICATIONS"
             }
             else -> return false
         }
@@ -1998,6 +2337,14 @@ class AiTutorViewModel(
                 Pair("103", "AI & Modern Tech Concepts")
             lower.contains("aptitude") || lower.contains("interview") || lower.contains("quant") || lower.contains("math") || lower.contains("reasoning") || lower.contains("puzzle") || lower.contains("prep") ->
                 Pair("104", "Aptitude & Interview Prep")
+            lower.contains("dsa") || lower.contains("data structure") || lower.contains("algorithm") ->
+                Pair("105", "Data Structures & Algorithms")
+            lower.contains("java") || lower.contains("oops") || lower.contains("object oriented") ->
+                Pair("106", "Java & OOPs Fundamentals")
+            lower.contains("os") || lower.contains("cn") || lower.contains("operating system") || lower.contains("networking") || lower.contains("network") ->
+                Pair("107", "OS & Networking Principles")
+            lower.contains("android") || lower.contains("kotlin") || lower.contains("compose") || lower.contains("app dev") ->
+                Pair("108", "Android App Development")
             else -> Pair("101", "Python & Coding Logic")
         }
     }

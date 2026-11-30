@@ -187,6 +187,79 @@ class QuizViewModel(
             return
         }
 
+        val isMixedQuiz = chapterId == -888 || decodedSub.equals("MIXED", ignoreCase = true) || decodedSub.equals("MIXED_QUIZ", ignoreCase = true)
+        if (isMixedQuiz) {
+            scope.launch {
+                val lessonProgressDao = quizDao as? com.siamts.synapse.data.local.LessonProgressDao
+                    ?: (QuizLocalDatabase.getInstance() as? com.siamts.synapse.data.local.LessonProgressDao)
+                val completedList = lessonProgressDao?.getProgressForUser("1")
+                    ?.filter { it.isCompleted || it.conceptDone || it.quizDone }.orEmpty()
+
+                val completedMcqs = mutableListOf<QuizQuestionDto>()
+                for (prog in completedList) {
+                    val subj = BaseCurriculumData.getSubjectById(prog.trackId)
+                        ?: catalogRepo?.getSubjectById(prog.trackId)
+                    val chapter = subj?.chapters?.getOrNull(prog.chapterIndex - 1)
+                        ?: subj?.chapters?.firstOrNull { it.chapterId % 10 == prog.chapterIndex }
+                    if (chapter != null && chapter.mcqs.isNotEmpty()) {
+                        completedMcqs.addAll(chapter.mcqs)
+                    }
+                }
+
+                val allTrackMcqs = mutableListOf<QuizQuestionDto>()
+                if (completedMcqs.size < 10) {
+                    val allSubjects = BaseCurriculumData.subjects.ifEmpty {
+                        catalogRepo?.getAllSubjects().orEmpty()
+                    }
+                    for (s in allSubjects) {
+                        for (ch in s.chapters) {
+                            allTrackMcqs.addAll(ch.mcqs)
+                        }
+                    }
+                }
+
+                val pool = if (completedMcqs.size >= 10) completedMcqs else (completedMcqs + allTrackMcqs).distinctBy { it.question.trim().lowercase() }
+                val shuffled = pool.shuffled().take(10)
+                val finalQuestions = if (shuffled.isNotEmpty()) {
+                    shuffled.mapIndexed { idx, q -> q.copy(questionNumber = idx + 1) }
+                } else {
+                    listOf(
+                        QuizQuestionDto(
+                            id = 1,
+                            questionNumber = 1,
+                            question = "Which data structure operates on LIFO (Last-In, First-Out) principle?",
+                            options = mapOf("A" to "Queue", "B" to "Stack", "C" to "Tree", "D" to "Graph"),
+                            correctOption = "B",
+                            explanation = "A stack operates on the Last-In, First-Out (LIFO) principle."
+                        )
+                    )
+                }
+
+                currentSubjectId = "MIXED"
+                currentChapterId = "0"
+                isGeneralQuiz = true
+                val fQ = finalQuestions.first()
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = null,
+                        chapterId = 0,
+                        currentQuestionIndex = 1,
+                        topicTag = "MIXED QUIZ · 10 QUESTIONS",
+                        title = "Mixed Quiz (Completed Lessons)",
+                        questions = finalQuestions,
+                        totalQuestions = finalQuestions.size,
+                        questionText = fQ.question,
+                        options = buildOptionsFromDto(fQ),
+                        selectedOptionId = null,
+                        answersMap = emptyMap(),
+                        submissionResult = null
+                    )
+                }
+            }
+            return
+        }
+
         isGeneralQuiz = chapterId <= 0 || chapterId == 9999
         val isRevisionTest = isGeneralQuiz
         val targetChapterId = if (isRevisionTest) {

@@ -45,7 +45,8 @@ class AiTutorFollowUpTest {
             val shortResp = engine.generateResponse(query)
             assertTrue("Query '$query' should trigger context follow-up", shortResp.isFollowUp)
             assertNotNull("Should retain matched topic", shortResp.matchedTopic)
-            assertTrue("Should contain concise summary points", shortResp.paragraph2.contains("Core Principle") || shortResp.paragraph2.contains("Takeaway"))
+            assertTrue("Should be concise under 40 words", shortResp.paragraph1.split("\\s+".toRegex()).filter { it.isNotBlank() }.size <= 40)
+            assertTrue("Should not have multi-section headers in paragraph2", shortResp.paragraph2.isBlank())
         }
     }
 
@@ -82,7 +83,8 @@ class AiTutorFollowUpTest {
         assertEquals("Mathematics", response.matchedSubject)
         assertEquals("Limits and Continuity", response.matchedTopic)
         assertTrue(response.isFollowUp)
-        assertTrue(response.paragraph1.contains("Limits and Continuity"))
-        assertTrue(response.paragraph2.contains("Core Principle"))
+        assertTrue(response.paragraph1.isNotBlank())
+        assertTrue("Short response should be concise under 40 words", response.paragraph1.split("\\s+".toRegex()).filter { it.isNotBlank() }.size <= 40)
+        assertTrue("Paragraph2 should be empty to prevent big paragraph dumps", response.paragraph2.isBlank())
     }
 }

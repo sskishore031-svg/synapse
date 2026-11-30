@@ -1062,7 +1062,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     override suspend fun getAllNotes(userId: Int): List<NoteEntity> = withContext(Dispatchers.IO) {
         if (!hasAndroidContext) {
             return@withContext inMemoryNotes
-                .filter { it.userId == userId || userId == 1 }
+                .filter { it.userId == userId }
                 .distinctBy { "${it.userId}_${it.title.trim().lowercase()}" }
         }
 
@@ -1071,7 +1071,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             val cursor = db.query(
                 "study_notes",
                 null,
-                "user_id = ? OR user_id = 1",
+                "user_id = ?",
                 arrayOf(userId.toString()),
                 null,
                 null,
@@ -1111,7 +1111,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
         } catch (_: Throwable) {}
 
         inMemoryNotes
-            .filter { it.userId == userId || userId == 1 }
+            .filter { it.userId == userId }
             .distinctBy { "${it.userId}_${it.title.trim().lowercase()}" }
     }
 
@@ -1419,13 +1419,20 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun getAllSessions(): List<StudySessionEntity> = withContext(Dispatchers.IO) {
+        val currentUserId = try {
+            com.siamts.synapse.data.local.SessionManager.getInstanceOrNull()?.getSessionUser()?.id ?: 1
+        } catch (_: Throwable) { 1 }
         if (!hasAndroidContext) {
-            return@withContext inMemoryStudySessions.toList()
+            return@withContext inMemoryStudySessions.filter { it.userId == currentUserId || currentUserId == 1 }.toList()
         }
         val list = mutableListOf<StudySessionEntity>()
         try {
             val db = readableDatabase
-            val cursor = db.query("study_sessions", null, null, null, null, null, "id DESC")
+            val cursor = db.query(
+                "study_sessions", null,
+                "user_id = ?", arrayOf(currentUserId.toString()),
+                null, null, "id DESC"
+            )
             cursor.use { c ->
                 val idIdx = c.getColumnIndexOrThrow("id")
                 val uIdx = c.getColumnIndexOrThrow("user_id")
@@ -1450,7 +1457,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             }
             list
         } catch (_: Throwable) {
-            inMemoryStudySessions.toList()
+            inMemoryStudySessions.filter { it.userId == currentUserId || currentUserId == 1 }.toList()
         }
     }
 
@@ -1753,7 +1760,8 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     override suspend fun getProgressForUser(
         userId: String
     ): List<LessonProgressEntity> = withContext(Dispatchers.IO) {
-        val memList = inMemoryLessonProgress.values.filter { (it.userId == userId || it.userId == "1") && (it.isCompleted || it.conceptDone || it.quizDone) }.distinctBy { "${it.trackId}_${it.chapterIndex}" }
+        // Strict userId filter — never leak another user's progress
+        val memList = inMemoryLessonProgress.values.filter { it.userId == userId && (it.isCompleted || it.conceptDone || it.quizDone) }.distinctBy { "${it.trackId}_${it.chapterIndex}" }
         if (!hasAndroidContext || memList.isNotEmpty()) {
             return@withContext memList
         }
@@ -1763,7 +1771,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             val cursor = db.query(
                 "lesson_progress",
                 null,
-                "(user_id = ? OR user_id = '1') AND (is_completed = 1 OR concept_done = 1 OR quiz_done = 1)",
+                "user_id = ? AND (is_completed = 1 OR concept_done = 1 OR quiz_done = 1)",
                 arrayOf(userId),
                 null, null, "completed_at ASC"
             )
@@ -1810,10 +1818,11 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
         userId: String
     ): kotlinx.coroutines.flow.Flow<List<LessonProgressEntity>> {
         return kotlinx.coroutines.flow.flow {
-            val initial = (getProgressForUser(userId) + getProgressForUser("1")).distinctBy { "${it.trackId}_${it.chapterIndex}" }
+            // Strict: only emit progress rows belonging to this userId
+            val initial = getProgressForUser(userId).distinctBy { "${it.trackId}_${it.chapterIndex}" }
             emit(initial)
             progressStateFlow.collect { list ->
-                val filtered = list.filter { (it.userId == userId || it.userId == "1") && (it.isCompleted || it.conceptDone || it.quizDone) }.distinctBy { "${it.trackId}_${it.chapterIndex}" }
+                val filtered = list.filter { it.userId == userId && (it.isCompleted || it.conceptDone || it.quizDone) }.distinctBy { "${it.trackId}_${it.chapterIndex}" }
                 emit(filtered)
             }
         }
@@ -2084,5 +2093,19 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
                 INSTANCE ?: QuizLocalDatabase(context).also { INSTANCE = it }
             }
         }
+
+        /** Returns the existing singleton instance without creating a new one. */
+        fun getInstanceOrNull(): QuizLocalDatabase? = INSTANCE
+    }
+
+    /**
+     * Clears the in-memory lesson progress cache so the next logged-in user
+     * starts from a clean slate without seeing the previous user's data.
+     */
+    fun clearInMemoryProgressCache() {
+        inMemoryLessonProgress.clear()
+        progressStateFlow.value = emptyList()
+        inMemoryStudySessions.clear()
+        inMemoryRecords.clear()
     }
 }

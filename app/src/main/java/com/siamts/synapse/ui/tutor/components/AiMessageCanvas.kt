@@ -1,7 +1,10 @@
 package com.siamts.synapse.ui.tutor.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,11 +46,14 @@ import androidx.compose.ui.unit.sp
 import com.siamts.synapse.ui.theme.BlueAccent
 import com.siamts.synapse.ui.theme.CyanAccent
 import com.siamts.synapse.ui.theme.CyanGlow
+import com.siamts.synapse.ui.theme.AmberGold
 import com.siamts.synapse.ui.theme.LocalThemeIsDark
 import com.siamts.synapse.ui.theme.PurpleAccent
 import com.siamts.synapse.ui.theme.SunsetOrange
+import com.siamts.synapse.ui.theme.SurfaceBorder
 import com.siamts.synapse.ui.theme.TextPrimary
 import com.siamts.synapse.ui.tutor.ChatMessage
+import com.siamts.synapse.ui.tutor.QuizLauncherChip
 import com.siamts.synapse.ui.tutor.NeuralWaveTypingIndicator
 import com.siamts.synapse.ui.welcome.components.BrainGraphic
 
@@ -67,7 +73,8 @@ fun AiMessageCanvas(
     onElaborate: () -> Unit,
     modifier: Modifier = Modifier,
     onFormatTwoMark: () -> Unit = {},
-    onFormatFiveMark: () -> Unit = {}
+    onFormatFiveMark: () -> Unit = {},
+    onChipClick: ((QuizLauncherChip) -> Unit)? = null
 ) {
     val isDark = LocalThemeIsDark.current
     val textColor = if (isDark) TextPrimary else Color(0xFF0F172A)
@@ -155,6 +162,59 @@ fun AiMessageCanvas(
             if (!message.paragraph2.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(10.dp))
                 AiMarkdownText(text = message.paragraph2, textColor = textColor)
+            }
+        }
+
+        if (message.quickActionChips.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                message.quickActionChips.forEach { chip ->
+                    val isMixed = chip.isMixed
+                    val chipBg = when {
+                        isMixed -> if (isDark) SunsetOrange.copy(alpha = 0.22f) else SunsetOrange.copy(alpha = 0.12f)
+                        isDark -> Color(0xFF1E293B)
+                        else -> Color(0xFFF1F5F9)
+                    }
+                    val chipBorderColor = when {
+                        isMixed -> SunsetOrange
+                        isDark -> SurfaceBorder
+                        else -> Color(0xFFCBD5E1)
+                    }
+                    val chipTextColor = when {
+                        isMixed -> if (isDark) AmberGold else SunsetOrange
+                        isDark -> Color(0xFFF1F5F9)
+                        else -> Color(0xFF1E293B)
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(chipBg)
+                            .border(BorderStroke(1.dp, chipBorderColor), RoundedCornerShape(16.dp))
+                            .clickable { onChipClick?.invoke(chip) }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (chip.icon.isNotBlank()) {
+                                Text(text = chip.icon, fontSize = 13.sp)
+                            }
+                            Text(
+                                text = chip.label,
+                                color = chipTextColor,
+                                fontSize = 12.sp,
+                                fontWeight = if (isMixed) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
             }
         }
 

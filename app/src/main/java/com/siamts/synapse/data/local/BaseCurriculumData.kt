@@ -50,6 +50,9 @@ object BaseCurriculumData {
             // Track 8: Android & App Architecture
             trimmed in setOf("android_dev", "108", "android", "compose", "app architecture", "android & app architecture", "android-app-architecture", "sub_android") -> 108
 
+            // Mixed Quiz
+            trimmed in setOf("mixed", "mixed_quiz", "sub_mixed", "mixed quiz") -> -888
+
             // Fallback numeric parsing
             trimmed == "1" -> 101
             trimmed == "2" -> 102

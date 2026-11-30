@@ -180,18 +180,14 @@ fun SettingsScreen(
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .background(cardBgColor, CircleShape)
-                        .border(1.dp, cardBorderColor, CircleShape)
-                        .clickable { onBackClick() },
-                    contentAlignment = Alignment.Center
+                IconButton(
+                    onClick = onBackClick,
+                    modifier = Modifier.size(36.dp)
                 ) {
                     Text(
                         text = "←",
                         color = primaryTextColor,
-                        fontSize = 20.sp,
+                        fontSize = 22.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }

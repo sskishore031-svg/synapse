@@ -1777,9 +1777,8 @@ class MainActivity : ComponentActivity() {
                                         switchTab(AppScreen.SubjectSelection)
                                     },
                                     onNavigateToQuiz = { subjectId, subjectName ->
-                                        val sId = subjectId?.toIntOrNull()
-                                        if (sId != null && !subjectName.isNullOrBlank()) {
-                                            navigateTo(AppScreen.SubjectQuizSelection(sId, subjectName))
+                                        if (!subjectId.isNullOrBlank()) {
+                                            navigateTo(AppScreen.DynamicQuizAttempt(chapterId = 0, subjectId = subjectId))
                                         } else {
                                             navigateTo(AppScreen.QuizHomeSelection)
                                         }
@@ -1792,6 +1791,15 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onNavigateToProfile = {
                                         navigateTo(AppScreen.Profile)
+                                    },
+                                    onNavigateToSettings = {
+                                        navigateTo(AppScreen.Settings)
+                                    },
+                                    onNavigateToNotifications = {
+                                        navigateTo(AppScreen.NotificationsSettings)
+                                    },
+                                    onNavigateToMistakeVault = {
+                                        navigateTo(AppScreen.DynamicQuizAttempt(chapterId = -999, subjectId = "MISTAKE_VAULT"))
                                     },
                                     onNavigateToProgress = {
                                         navigateTo(AppScreen.ProgressAnalytics())

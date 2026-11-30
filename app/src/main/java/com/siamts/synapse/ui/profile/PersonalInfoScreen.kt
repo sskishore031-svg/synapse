@@ -147,7 +147,6 @@ fun PersonalInfoScreen(
     val cardBorder = if (isDark) SurfaceBorder else LightBorder
     val textPrimaryColor = if (isDark) TextPrimary else LightTextPrimary
     val textSecondaryColor = if (isDark) TextSecondary else LightTextSecondary
-    val headerButtonBg = if (isDark) Color(0xFF161F42) else Color(0xFFEEF1F7)
 
     Box(
         modifier = modifier
@@ -168,11 +167,9 @@ fun PersonalInfoScreen(
                 ) {
                     IconButton(
                         onClick = onBackClick,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .background(headerButtonBg, CircleShape)
+                        modifier = Modifier.size(36.dp)
                     ) {
-                        Text(text = "←", color = textPrimaryColor, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text(text = "←", color = textPrimaryColor, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     }
 
                     Spacer(modifier = Modifier.width(12.dp))

@@ -107,10 +107,13 @@ object SynapseDatabase {
         seederScope.launch {
             try {
                 val dao = getStudySessionDao(context)
+                val activeUserId = try {
+                    SessionManager.getInstanceOrNull()?.getSessionUser()?.id ?: 1
+                } catch (_: Throwable) { 1 }
                 val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
                 val today = sdf.format(java.util.Date())
                 val session = StudySessionEntity(
-                    userId = 1,
+                    userId = activeUserId,
                     trackName = trackName,
                     category = category,
                     durationMinutes = durationMinutes,
@@ -130,13 +133,13 @@ object SynapseDatabase {
     suspend fun backfillQuizProgressFromQuizRecords(
         userId: String = "1",
         context: Context? = try { SynapseApplication.getAppContext() } catch (_: Throwable) { null }
-    ) = kotlinx.coroutines.withContext(Dispatchers.IO) {
+    ) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val quizDao = getInstance(context)
         val progressDao = getLessonProgressDao(context)
         val allRecords = try { quizDao.getAllRecords() } catch (_: Throwable) { emptyList() }
         if (allRecords.isEmpty()) return@withContext
 
-        // Group records by canonical trackId (python, sql, ai, aptitude, dsa, java_oops, os_cn, android_dev)
+        // Group records by canonical trackId
         val recordsByTrack = allRecords.groupBy { rec ->
             TrackMapping.normalizeTrackId(rec.subjectId.ifBlank { rec.chapterId })
         }
@@ -156,28 +159,20 @@ object SynapseDatabase {
                     creditedChapters.add(idx)
                     try {
                         progressDao.markQuizDone(userId = userId, trackId = trackId, chapterIndex = idx)
-                        if (userId != "1") {
-                            progressDao.markQuizDone(userId = "1", trackId = trackId, chapterIndex = idx)
-                        }
                     } catch (_: Throwable) {}
                 }
             }
 
-            // 2. Remaining records (e.g. from Quiz Hub general subject quizzes)
-            // Each completed quiz awards a quizDone (+10%) to the next uncompleted chapter (1..5)
+            // 2. Remaining records (from Quiz Hub general subject quizzes)
             val totalQuizzesForTrack = records.size
             var remainingGeneralQuizzes = (totalQuizzesForTrack - creditedChapters.size).coerceAtLeast(0)
 
             for (idx in 1..5) {
                 if (remainingGeneralQuizzes <= 0) break
                 val existing = progressDao.getChapterProgress(trackId, idx, userId)
-                    ?: progressDao.getChapterProgress(trackId, idx, "1")
                 if (existing?.quizDone != true) {
                     try {
                         progressDao.markQuizDone(userId = userId, trackId = trackId, chapterIndex = idx)
-                        if (userId != "1") {
-                            progressDao.markQuizDone(userId = "1", trackId = trackId, chapterIndex = idx)
-                        }
                     } catch (_: Throwable) {}
                     creditedChapters.add(idx)
                     remainingGeneralQuizzes--
@@ -189,9 +184,6 @@ object SynapseDatabase {
             for (idx in 1..minChaptersToCredit) {
                 try {
                     progressDao.markQuizDone(userId = userId, trackId = trackId, chapterIndex = idx)
-                    if (userId != "1") {
-                        progressDao.markQuizDone(userId = "1", trackId = trackId, chapterIndex = idx)
-                    }
                 } catch (_: Throwable) {}
             }
         }

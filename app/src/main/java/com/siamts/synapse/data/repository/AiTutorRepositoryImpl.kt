@@ -1,5 +1,6 @@
 package com.siamts.synapse.data.repository
 
+import com.siamts.synapse.data.model.AiChatMessageHistoryDto
 import com.siamts.synapse.data.model.AiTutorHistoryResponse
 import com.siamts.synapse.data.model.AiTutorRequest
 import com.siamts.synapse.data.model.AiTutorResponse
@@ -18,7 +19,9 @@ class AiTutorRepositoryImpl(
         includeFormulas: Boolean?,
         includeExamples: Boolean?,
         useEmojis: Boolean?,
-        consecutiveUnclear: Int?
+        consecutiveUnclear: Int?,
+        history: List<AiChatMessageHistoryDto>?,
+        availableSubjects: List<String>?
     ): Result<AiTutorResponse> {
         return try {
             val response = api.askQuestion(
@@ -30,7 +33,9 @@ class AiTutorRepositoryImpl(
                     includeFormulas = includeFormulas,
                     includeExamples = includeExamples,
                     useEmojis = useEmojis,
-                    consecutiveUnclear = consecutiveUnclear
+                    consecutiveUnclear = consecutiveUnclear,
+                    history = history,
+                    availableSubjects = availableSubjects
                 )
             )
             if (response.isSuccessful && response.body() != null) {

@@ -20,6 +20,13 @@ import java.io.InputStreamReader
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
+data class NegationIntentResult(
+    val isQuizIntent: Boolean = false,
+    val positiveSubjectId: String? = null,
+    val positiveSubjectName: String? = null,
+    val negatedSubjectIds: List<String> = emptyList()
+)
+
 /**
  * Knowledge chunk representing an educational concept across subjects.
  */
@@ -82,7 +89,8 @@ data class LocalAiResponse(
     val isFarewell: Boolean = false,
     val isNameCapture: Boolean = false,
     val capturedName: String? = null,
-    val isPreferenceUpdate: Boolean = false
+    val isPreferenceUpdate: Boolean = false,
+    val actionCommand: String? = null
 )
 
 /**
@@ -620,6 +628,21 @@ class LocalAIEngine private constructor(context: Context?) {
             return nameSettingResp
         }
 
+        // 1.7. STAGE 1.7: Negation & Quiz Subject Switch ("I don't want Python quiz, I want Aptitude")
+        val negationQuiz = parseNegationIntent(query)
+        if (negationQuiz != null && negationQuiz.positiveSubjectId != null) {
+            consecutiveUnclearCount = 0
+            val subName = negationQuiz.positiveSubjectName ?: "Subject"
+            val cmd = "START_QUIZ_${negationQuiz.positiveSubjectId}"
+            val p1 = "Starting your $subName quiz! Good luck with the practice questions."
+            return LocalAiResponse(
+                paragraph1 = p1,
+                matchedSubject = negationQuiz.positiveSubjectName,
+                actionCommand = cmd,
+                confidenceScore = 100.0
+            )
+        }
+
         // 2. STAGE 2: Formatting & Style Preferences ("no formula", "no example", "no emoji", "no need of formula and example")
         val stylePrefResp = checkStylePreferenceIntent(lowerQuery, normalized)
         if (stylePrefResp != null) {
@@ -652,6 +675,11 @@ class LocalAIEngine private constructor(context: Context?) {
         if (isDoubtAssistanceQuery(normalized)) {
             consecutiveUnclearCount = 0
             return buildDoubtAssistanceResponse()
+        }
+
+        if (isAddSubjectInquiry(normalized)) {
+            consecutiveUnclearCount = 0
+            return buildAddSubjectInquiryResponse()
         }
 
         if (isSubjectCatalogQuery(normalized)) {
@@ -1402,6 +1430,10 @@ class LocalAIEngine private constructor(context: Context?) {
                 "I know Python, SQL, Modern AI, and Aptitude inside and out, and my goal is helping you excel in technical placement exams and interviews!"
             normalized.contains("hello friend") || normalized.contains("hi friend") || normalized.contains("hey friend") ->
                 "Hey friend! Great to see you. Which track shall we dive into today: Python, SQL, AI, or Aptitude?"
+            normalized.contains("can you eat") || normalized.contains("did you eat") || normalized.contains("saaptiya") || normalized.contains("saptingala") || normalized.contains("what do you eat") ->
+                "Haha, thanks for checking in on me! As an AI in SYNAPSE, I run entirely on electricity and good code rather than food! ⚡ Make sure to keep yourself well-nourished and hydrated!"
+            normalized.contains("ena pandra") || normalized.contains("enna pandra") || normalized.contains("ena panra") || normalized.contains("enna panra") || normalized.contains("what are you doing") ->
+                "I'm right here in the digital realm, ready and energized to assist you in SYNAPSE! What are you working on right now?"
             else -> null
         }
         return reply?.let {
@@ -2593,16 +2625,14 @@ class LocalAIEngine private constructor(context: Context?) {
         }
 
         // 2. Creator of Python
-        val isPythonCreator = (clean.contains("who") && (clean.contains("created") || clean.contains("invented") || clean.contains("made") || clean.contains("developed") || clean.contains("designed") || clean.contains("father")) && clean.contains("python")) ||
-                clean.contains("father of python") || clean == "who created python" || clean == "who invented python"
+        val isPythonCreator = (clean.contains("who") && (clean.contains("created") || clean.contains("found") || clean.contains("invented") || clean.contains("made") || clean.contains("developed") || clean.contains("designed") || clean.contains("father")) && clean.contains("python")) ||
+                clean.contains("father of python") || clean.contains("who found python") || clean == "who created python" || clean == "who invented python"
         if (isPythonCreator) {
-            val p1 = "* **Creator of Python:**\n**Guido van Rossum**, a Dutch computer programmer, created Python in 1989 and officially released it in **February 1991** at Centrum Wiskunde & Informatica (CWI) in the Netherlands. For decades he was recognized as Python's 'Benevolent Dictator For Life' (BDFL)."
-            val p2 = "* **Design Philosophy:**\nGuido designed Python around \"The Zen of Python\" (PEP 20): *\"Simple is better than complex. Readability counts.\"* It has become the dominant language for Data Science, AI/ML, and rapid backend service development."
+            val p1 = "Python was created by **Guido van Rossum** in 1989 and first released in **1991**. He designed it with a focus on clean, readable syntax and developer productivity."
             val sub = "Python & Coding Logic"
-            val ch = "Python Fundamentals"
             val top = "Python History & Guido van Rossum"
-            recordTurn(rawQuery, KnowledgeChunk(chunkId = "direct_${System.currentTimeMillis()}", subject = sub, chapter = ch, topic = top, content = "$p1\n\n$p2"))
-            return LocalAiResponse(p1, p2, matchedSubject = sub, matchedChapter = ch, matchedTopic = top, confidenceScore = 99.0)
+            recordTurn(rawQuery, KnowledgeChunk(chunkId = "direct_${System.currentTimeMillis()}", subject = sub, chapter = "Python Fundamentals", topic = top, content = p1))
+            return LocalAiResponse(p1, "", matchedSubject = sub, matchedChapter = null, matchedTopic = top, confidenceScore = 100.0)
         }
 
         // 3. Creator of SQL
@@ -2931,7 +2961,128 @@ class LocalAIEngine private constructor(context: Context?) {
             return LocalAiResponse(p1, p2, matchedSubject = sub, matchedChapter = ch, matchedTopic = top, confidenceScore = 99.0)
         }
 
+        // 12f. Hello World & Basic Coding
+        val isHelloWorldOrBasicCoding = clean.contains("hello world") ||
+                (clean.contains("basic coding") && clean.contains("python")) || clean == "basic coding" ||
+                clean.contains("first python code") || clean.contains("first program") || clean == "hello world python basic coding"
+        if (isHelloWorldOrBasicCoding) {
+            val p1 = "Here is the basic **Hello World** program in Python:\n\n```python\n# Python Hello World - Basic Coding\nprint(\"Hello, World!\")\n```\n\n`print()` outputs text to the screen. It is the fundamental starting point in Python programming and basic coding."
+            val sub = "Python & Coding Logic"
+            val top = "Python Hello World"
+            recordTurn(rawQuery, KnowledgeChunk(chunkId = "direct_${System.currentTimeMillis()}", subject = sub, chapter = "Python Basics", topic = top, content = p1))
+            return LocalAiResponse(p1, "", matchedSubject = sub, matchedChapter = null, matchedTopic = top, confidenceScore = 100.0)
+        }
+
+        // 12g. Aptitude Short Definition
+        val isAptitudeDef = clean.contains("aptitude") && (
+                clean.contains("what is") || clean.contains("only what is") || clean.contains("define") ||
+                clean.contains("short") || clean.contains("brief") || clean.contains("meaning") || clean == "what is aptitude"
+        )
+        if (isAptitudeDef) {
+            val p1 = "Aptitude is your natural ability to learn, reason logically, and solve quantitative or analytical problems quickly. In placement exams, it tests numerical ability, logical reasoning, and verbal comprehension to evaluate problem-solving speed and accuracy."
+            val sub = "Aptitude & Interview Prep"
+            val top = "Aptitude"
+            recordTurn(rawQuery, KnowledgeChunk(chunkId = "direct_${System.currentTimeMillis()}", subject = sub, chapter = "Placement Fundamentals", topic = top, content = p1))
+            return LocalAiResponse(p1, "", matchedSubject = sub, matchedChapter = null, matchedTopic = top, confidenceScore = 100.0)
+        }
+
         return null
+    }
+
+    private fun handleCustomPrintRequest(rawQuery: String, clean: String): LocalAiResponse? {
+        val lang = when {
+            clean.contains("java") && !clean.contains("javascript") -> "java"
+            clean.contains("javascript") || clean.contains("js") -> "javascript"
+            clean.contains("c++") || clean.contains("cpp") -> "cpp"
+            Regex("\\b(?:in\\s+c|c\\s+program|c\\s+code|c\\s+language)\\b").containsMatchIn(clean) -> "c"
+            else -> "python"
+        }
+
+        var phrase = ""
+        val quotedMatch = Regex("[\"']([^\"']+)[\"']").find(rawQuery)
+        if (quotedMatch != null) {
+            phrase = quotedMatch.groupValues[1].trim()
+        } else {
+            var text = rawQuery.replace(Regex("^(?:please\\s+)?(?:how\\s+to\\s+)?(?:can\\s+you\\s+)?(?:write\\s+(?:a\\s+)?(?:simple\\s+)?(?:program|code)\\s+to\\s+)?(?:print|display|output)\\s+", RegexOption.IGNORE_CASE), "").trim()
+            text = text.replace(Regex("\\s+(?:program\\s+code\\s+in\\s+[a-zA-Z+#]+|program\\s+in\\s+[a-zA-Z+#]+|code\\s+in\\s+[a-zA-Z+#]+|in\\s+[a-zA-Z+#]+|program\\s+code|program|code)$", RegexOption.IGNORE_CASE), "").trim()
+            phrase = text
+        }
+
+        if (phrase.isBlank() || phrase.length >= 80 || phrase.equals("something", ignoreCase = true) || phrase.equals("a program", ignoreCase = true)) {
+            return null
+        }
+
+        val displayPhrase = if (phrase.lowercase(Locale.ROOT) == phrase) {
+            phrase.split(" ").joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
+        } else {
+            phrase
+        }
+
+        val p1: String
+        val sub: String
+        val top: String
+        when (lang) {
+            "java" -> {
+                p1 = "Here is the Java program to print **\"$displayPhrase\"**:\n\n```java\npublic class Main {\n    public static void main(String[] args) {\n        System.out.println(\"$displayPhrase\");\n    }\n}\n```\n\n`System.out.println()` prints the string followed by a newline to standard output."
+                sub = "Java & OOPs Fundamentals"
+                top = "Java Print Statement"
+            }
+            "c" -> {
+                p1 = "Here is the C program to print **\"$displayPhrase\"**:\n\n```c\n#include <stdio.h>\n\nint main() {\n    printf(\"$displayPhrase\\n\");\n    return 0;\n}\n```\n\n`printf()` from `<stdio.h>` outputs formatted text to the terminal."
+                sub = "C Programming"
+                top = "C Print Statement"
+            }
+            "cpp" -> {
+                p1 = "Here is the C++ program to print **\"$displayPhrase\"**:\n\n```cpp\n#include <iostream>\nusing namespace std;\n\nint main() {\n    cout << \"$displayPhrase\" << endl;\n    return 0;\n}\n```\n\n`cout <<` streams the text to standard output."
+                sub = "C++ Programming"
+                top = "C++ Print Statement"
+            }
+            "javascript" -> {
+                p1 = "Here is the JavaScript program to print **\"$displayPhrase\"**:\n\n```javascript\nconsole.log(\"$displayPhrase\");\n```\n\n`console.log()` writes output to the console."
+                sub = "JavaScript"
+                top = "JavaScript Print Statement"
+            }
+            else -> {
+                p1 = "Here is the Python program to print **\"$displayPhrase\"**:\n\n```python\n# Print \"$displayPhrase\" in Python\nprint(\"$displayPhrase\")\n```\n\nThe `print()` function outputs the specified string directly to the console."
+                sub = "Python & Coding Logic"
+                top = "Python Print Statement"
+            }
+        }
+
+        recordTurn(rawQuery, KnowledgeChunk(chunkId = "print_${System.currentTimeMillis()}", subject = sub, chapter = "Basic Programs", topic = top, content = p1))
+        return LocalAiResponse(p1, "", matchedSubject = sub, matchedChapter = null, matchedTopic = top, confidenceScore = 100.0)
+    }
+
+    private fun checkSubjectBenefitsIntent(rawQuery: String, clean: String): LocalAiResponse? {
+        val isBenefitInquiry = clean.contains("what gain") || clean.contains("gain is") || clean.contains("gain in") ||
+                clean.contains("benefits of") || clean.contains("benefit of") || clean.contains("importance of") ||
+                clean.contains("why study") || clean.contains("why learn") || clean.contains("why should i learn") ||
+                clean.contains("why should i study") || clean.contains("advantage of") || clean.contains("advantages of") ||
+                clean.contains("use of studying") || clean.contains("purpose of studying")
+        if (!isBenefitInquiry) return null
+
+        val p1 = when {
+            clean.contains("aptitude") ->
+                "Studying **Quantitative & Logical Aptitude** provides 3 decisive placement advantages:\n\n1. **Screening Round Filter:** Over 70% of candidate filtering in top recruitment drives (TCS, Infosys, Cognizant, Wipro, Accenture) occurs in the initial Aptitude exam.\n2. **Mental Calculation & Speed:** Trains rapid numerical calculations, percentage shortcuts, and data interpretation under strict time pressure.\n3. **Structured Deduction:** Sharpens logical deduction, blood relations, and syllogisms critical for real-world analytical and management roles."
+            clean.contains("python") ->
+                "Studying **Python & Coding Logic** offers 3 major benefits:\n\n1. **Clean & Concise Syntax:** Lets you focus directly on algorithmic logic without fighting verbose boilerplate code.\n2. **Industry Dominance:** The primary language for AI/ML, Data Science, backend APIs, and automation scripts.\n3. **Interview Acceptance:** Universally accepted in campus coding rounds and technical interviews."
+            clean.contains("sql") || clean.contains("database") ->
+                "Studying **SQL & Database Management** delivers 3 critical advantages:\n\n1. **Universal Backend Requirement:** Relational databases store the data of nearly every enterprise application.\n2. **Core Placement Focus:** Technical rounds consistently test JOINs, GROUP BY, aggregations, and query optimization.\n3. **Data Integrity (ACID):** Teaches you how transactions, indexing, and normalization maintain enterprise-grade reliability."
+            clean.contains("dsa") || clean.contains("algorithm") || clean.contains("data structure") ->
+                "Mastering **Data Structures & Algorithms (DSA)** provides 3 core benefits:\n\n1. **Benchmark for Product Companies:** FAANG/MAANG and high-package tech firms evaluate candidates primarily on DSA whiteboard problem solving.\n2. **Time & Space Optimization:** Equips you to analyze algorithmic complexity (\$O(1)\$ to \$O(N^2)\$) and write scalable code.\n3. **Structured Problem Solving:** Teaches how to choose the right data structure (HashMaps, Trees, Graphs, Heaps) for real-world engineering bottlenecks."
+            clean.contains("ai") || clean.contains("machine learning") || clean.contains("llm") ->
+                "Studying **AI & Emerging Technologies** delivers 3 cutting-edge advantages:\n\n1. **Future-Proof Skillset:** Prepares you for modern AI engineering, LLMs, fine-tuning, and RAG architectures.\n2. **Hands-On Application Building:** Learn to build intelligent systems, vector databases, and semantic search agents.\n3. **Competitive Edge:** Differentiates your resume in campus placements with modern full-stack AI skills."
+            clean.contains("java") ->
+                "Studying **Java & OOP** provides 3 major advantages:\n\n1. **Enterprise Standard:** The foundation of high-throughput banking systems, microservices, and Spring Boot enterprise architectures.\n2. **Strict OOP Mastery:** Solidifies encapsulation, inheritance, polymorphism, and abstraction design patterns.\n3. **Heavy Campus Demand:** Major MNCs frequently test core Java principles and multithreading."
+            clean.contains("os") || clean.contains("operating system") || clean.contains("network") || clean.contains("cn") ->
+                "Studying **OS & Computer Networks** gives you 3 fundamental benefits:\n\n1. **System Internals:** Understand how CPU scheduling, paging, virtual memory, and process synchronization actually work.\n2. **Network Protocol Proficiency:** Master TCP/IP, DNS, HTTP/HTTPS, and socket communication essential for backend and cloud systems.\n3. **Core CS Foundations:** Placement interviewers test deadlock conditions, threads vs processes, and OSI layers extensively."
+            clean.contains("android") || clean.contains("mobile") ->
+                "Studying **Android Development** offers 3 direct benefits:\n\n1. **Tangible Product Creation:** Build, test, and deploy interactive apps directly onto Android devices.\n2. **Modern Architecture:** Master Kotlin, Jetpack Compose, Coroutines, and MVVM patterns used throughout mobile engineering.\n3. **Compelling Portfolio:** Demonstrating working mobile apps with clean UI/UX makes your placement profile stand out."
+            else ->
+                "Mastering these subjects builds the problem-solving depth and technical accuracy required to clear preliminary campus screening rounds and excel in technical interviews!"
+        }
+        recordTurn(rawQuery, KnowledgeChunk(chunkId = "benefit_${System.currentTimeMillis()}", subject = "Placement Prep", chapter = "Subject Value", topic = "Why Study", content = p1))
+        return LocalAiResponse(p1, "", matchedSubject = "Placement Guidance", matchedChapter = null, matchedTopic = "Subject Value & Advantages", confidenceScore = 98.0)
     }
 
     private fun hasExplicitContextPronoun(lowerQuery: String): Boolean {
@@ -3115,28 +3266,26 @@ class LocalAIEngine private constructor(context: Context?) {
                 clean.contains("explain shortly") || clean.contains("shortly") ||
                 clean.contains("give me a short summary") || clean.contains("give a summary") ||
                 clean.contains("short summary") || clean == "summary" || clean.contains("summary of") ||
-                clean.contains("shorten this") || clean.contains("summarize this")
+                clean.contains("shorten this") || clean.contains("summarize this") ||
+                clean.contains("give it shortly") || clean.contains("dont give in big paras") ||
+                clean.contains("don't give in big paras") || clean.contains("no big paras") ||
+                clean.contains("in 2 lines") || clean.contains("2 lines") || clean.contains("tldr")
+    }
+
+    fun isSimplerQuery(normalized: String): Boolean {
+        val clean = normalized.lowercase(Locale.ROOT)
+        return clean.contains("simple words") || clean.contains("in simple words") ||
+                clean.contains("simpler") || clean.contains("easy words") || clean.contains("simple terms")
     }
 
     fun buildShortenedResponse(chunk: KnowledgeChunk): LocalAiResponse {
-        val def = if (chunk.definition.isNotBlank()) chunk.definition else chunk.content.substringBefore(".") + "."
-        val formula = if (chunk.formulaOrCoreRule.isNotBlank()) chunk.formulaOrCoreRule else "Core principle in ${chunk.subject}."
-        val example = if (chunk.workedExample.isNotBlank()) chunk.workedExample.substringBefore(".") + "." else "Applied in ${chunk.chapter}."
-
-        val p1 = "* **${chunk.topic}** (${chunk.subject})\n$def"
-        val p2 = buildString {
-            if (includeFormulas) {
-                appendLine("* **Core Principle & Formula:** $formula")
-            }
-            if (includeExamples) {
-                appendLine("* **Key Example & Takeaway:** $example")
-            }
-            append("* **Placement Exam Focus:** High-yield concept in ${chunk.chapter}.")
-        }.trim()
+        val def = if (chunk.definition.isNotBlank()) chunk.definition.trim() else chunk.content.substringBefore(".").trim() + "."
+        val shortSummary = if (def.length > 180) def.take(177) + "..." else def
+        val p1 = "In short: $shortSummary"
 
         return LocalAiResponse(
             paragraph1 = p1,
-            paragraph2 = p2,
+            paragraph2 = "",
             matchedSubject = chunk.subject,
             matchedChapter = chunk.chapter,
             matchedTopic = chunk.topic,
@@ -3719,9 +3868,10 @@ print("Flattened:", flattened)  # [1, 2, 3, 4, 5, 6, 7, 8, 9]
         }
 
         // 11. GENERAL PYTHON & CODING LOGIC (The Core User Request)
-        val isGeneralCodingLogic = clean.contains("coding logic") || clean.contains("python logic") ||
+        val hasPrintOrProgram = clean.contains("print") || clean.contains("program")
+        val isGeneralCodingLogic = !hasPrintOrProgram && (clean.contains("coding logic") || clean.contains("python logic") ||
                 clean.contains("programming logic") ||
-                (clean.contains("python") && (clean.contains("logic") || clean.contains("coding") || clean.contains("code") || clean.contains("program") || clean.contains("basics"))) ||
+                (clean.contains("python") && (clean.contains("logic") || clean.contains("basics"))) ||
                 clean in setOf(
                     "give me python and coding logic", "python and coding logic", "give me python logic",
                     "give me coding logic", "teach me python", "python basics", "python programming",
@@ -3729,7 +3879,7 @@ print("Flattened:", flattened)  # [1, 2, 3, 4, 5, 6, 7, 8, 9]
                     "give me python", "tell me python and coding logic", "explain python and coding logic",
                     "show me python and coding logic", "give me pyhon and coding logic", "pyhon and coding logic"
                 ) ||
-                (clean.contains("logic") && clean.contains("code"))
+                (clean.contains("logic") && clean.contains("code")))
 
         if (isGeneralCodingLogic) {
             val p1 = """
@@ -3971,31 +4121,141 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
         )
     }
 
+    private fun isAddSubjectInquiry(normalized: String): Boolean {
+        val hasAddSubject = normalized.contains("add subject") || normalized.contains("add a subject") ||
+                normalized.contains("custom subject") || normalized.contains("add syllabus")
+        val hasHelpOrExplain = normalized.contains("will you help") || normalized.contains("can you help") ||
+                normalized.contains("help in that") || normalized.contains("help me") ||
+                normalized.contains("support") || normalized.contains("explain") ||
+                normalized.contains("teach") || normalized.contains("if i add") ||
+                normalized.contains("also")
+        if (hasAddSubject && hasHelpOrExplain) return true
+        if (normalized.contains("if i add a subject") || normalized.contains("if i add subject")) return true
+        return false
+    }
+
+    private fun buildAddSubjectInquiryResponse(): LocalAiResponse {
+        val name = preferredName.trim().ifBlank { "Kishore" }
+        return LocalAiResponse(
+            paragraph1 = "Yes, $name! Any custom subject or syllabus you create in **Add Subject** is saved directly to your learning space, and I will immediately help explain its topics, generate smart notes, and create practice quizzes for it.",
+            paragraph2 = "",
+            confidenceScore = 98.0,
+            isGreeting = false
+        )
+    }
+
     private fun isSubjectCatalogQuery(normalized: String): Boolean {
         if (subjectCatalogPhrases.contains(normalized)) return true
         for (phrase in subjectCatalogPhrases) {
             if (phrase.length >= 8 && normalized.contains(phrase)) return true
         }
 
-        val words = normalized.split(" ").filter { it.isNotBlank() }
-        if (words.contains("subjects") && (words.contains("how") || words.contains("many") || words.contains("what") || words.contains("which") || words.contains("list") || words.contains("show") || words.contains("all"))) {
-            return true
-        }
+        val hasSubjectTerm = normalized.contains("subject") || normalized.contains("track") || normalized.contains("course")
+        val hasInquiryTerm = normalized.contains("what") || normalized.contains("which") ||
+                normalized.contains("list") || normalized.contains("show") ||
+                normalized.contains("available") || normalized.contains("you have") ||
+                normalized.contains("do you have") || normalized.contains("have right now") ||
+                normalized.contains("tell me") || normalized.contains("how many") ||
+                normalized.contains("all")
+        if (hasSubjectTerm && hasInquiryTerm) return true
 
         return false
     }
 
     private fun buildSubjectCatalogResponse(): LocalAiResponse {
+        val coreTracks = listOf(
+            "Python & Coding Logic",
+            "SQL & Database Management",
+            "AI & Emerging Technologies",
+            "Quantitative & Logical Aptitude",
+            "Data Structures & Algorithms",
+            "Java & Object-Oriented Programming",
+            "Operating Systems & Computer Networks",
+            "Android Development & Mobile Architecture"
+        )
+        val customTracks: List<String> = try {
+            val repo = com.siamts.synapse.data.repository.SubjectCatalogRepository.getInstanceOrNull()
+            repo?.getAddedSubjects()?.map { it.name }?.filter { it !in coreTracks } ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val p1 = "📚 **SYNAPSE Placement & Career Tracks**\n\nI feature comprehensive career tracks curated for software engineering campus placements, technical assessments, and interview rounds:"
+        val p2 = buildString {
+            appendLine("⚡ **Core Tracks Available On-Device:**")
+            coreTracks.forEachIndexed { idx, track ->
+                appendLine("• **$track**")
+            }
+            if (customTracks.isNotEmpty()) {
+                appendLine("\n*Custom Added Subjects in your Space:*")
+                customTracks.forEach { ct ->
+                    appendLine("• **$ct**")
+                }
+            }
+            append("\n💡 You can also tap **+ Add Subject** on the Home screen anytime to create and master your own custom syllabus!")
+        }
+
         return LocalAiResponse(
-            paragraph1 = "📚 **SYNAPSE AI Placement & Career Track Catalog (4 Core Tracks)**\n\nI feature 4 high-impact career tracks curated for software engineering campus placements, technical assessments, and interview rounds:",
-            paragraph2 = "⚡ **Core Tracks Available On-Device:**\n" +
-                    "• 🐍 **Python & Coding Logic**: Memory model, OOP, closures, algorithmic problem-solving & data structures\n" +
-                    "• 🗄️ **SQL & Database Management**: Schema design, ACID transactions, B-Tree indexing, complex joins & query optimization\n" +
-                    "• 🤖 **AI & Modern Tech Concepts**: Neural networks, LLMs, RAG architectures, cloud computing & cybersecurity\n" +
-                    "• 🎯 **Aptitude & Interview Prep**: Speed math, logical deduction, data interpretation & placement interview strategies\n\n" +
-                    "💡 *Every track includes interactive chapters, in-chat quizzes, and smart revision notes. Tell me which track you want to explore!*",
+            paragraph1 = p1,
+            paragraph2 = p2,
             confidenceScore = 98.0,
-            isTopicSuggestion = true
+            isTopicSuggestion = true,
+            isGreeting = false
+        )
+    }
+
+    fun parseNegationIntent(query: String): NegationIntentResult? {
+        val lower = query.lowercase(Locale.ROOT)
+        val hasNegation = lower.contains("don't want") || lower.contains("dont want") ||
+                lower.contains("do not want") || lower.contains("not ") || lower.contains("no ") ||
+                lower.contains("don't start") || lower.contains("dont start") || lower.contains("skip") ||
+                lower.contains("instead of")
+        if (!hasNegation) return null
+
+        val isQuiz = lower.contains("quiz") || lower.contains("test") || lower.contains("questions") || lower.contains("mcq")
+
+        val subjects = listOf(
+            Triple("101", "Python & Coding Logic", listOf("python", "coding logic", "py")),
+            Triple("102", "SQL & Database Management", listOf("sql", "database", "dbms", "rdbms")),
+            Triple("103", "AI & Modern Tech Concepts", listOf("ai", "artificial intelligence", "modern tech", "genai", "llm", "machine learning", "ml")),
+            Triple("104", "Aptitude & Interview Prep", listOf("aptitude", "quant", "quantitative", "reasoning", "logical", "interview prep")),
+            Triple("105", "Data Structures & Algorithms", listOf("dsa", "data structures", "algorithms")),
+            Triple("106", "Java & OOPs Mastery", listOf("java", "oops")),
+            Triple("107", "OS & Computer Networks", listOf("os", "cn", "operating system", "networks", "networking")),
+            Triple("108", "Android & App Architecture", listOf("android", "compose", "app dev"))
+        )
+
+        val parts = lower.split(Regex("(?:,|\\bbut\\b|\\binstead\\b|\\brather\\b|\\bi want\\b|\\bgive me\\b|\\bstart\\b|\\bswitch to\\b)"))
+        val negatedIds = mutableListOf<String>()
+        var posId: String? = null
+        var posName: String? = null
+
+        for (part in parts) {
+            val p = part.trim()
+            val isPartNegated = p.contains("don't") || p.contains("dont") || p.contains("not") || p.contains("no") || p.contains("skip")
+            for ((id, name, kws) in subjects) {
+                if (kws.any { p.contains(it) }) {
+                    if (isPartNegated) {
+                        negatedIds.add(id)
+                    } else if (posId == null) {
+                        posId = id
+                        posName = name
+                    }
+                }
+            }
+        }
+
+        if (posId != null && negatedIds.contains(posId)) {
+            negatedIds.remove(posId)
+        }
+
+        if (negatedIds.isEmpty() && posId == null) return null
+
+        return NegationIntentResult(
+            isQuizIntent = isQuiz,
+            positiveSubjectId = posId,
+            positiveSubjectName = posName,
+            negatedSubjectIds = negatedIds
         )
     }
 
@@ -4106,6 +4366,7 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
             return false
         }
         if (isShortenQuery(cleaned)) return true
+        if (isSimplerQuery(cleaned)) return true
         if (isElaborationQuery(cleaned)) return true
         if (examplePrompts.any { cleaned.contains(it) }) return true
         if (elaboratePrompts.any { cleaned.contains(it) }) return true
@@ -4127,6 +4388,20 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
         chunk: KnowledgeChunk
     ): LocalAiResponse {
         val cleaned = lowerQuery.replace(Regex("[^a-zA-Z0-9\\s]"), "").trim()
+
+        if (isSimplerQuery(cleaned)) {
+            val def = if (chunk.definition.isNotBlank()) chunk.definition.trim() else chunk.content.substringBefore(".").trim() + "."
+            val p1 = "In simple terms: $def Think of this as the clearest, most straightforward way to understand it!"
+            return LocalAiResponse(
+                paragraph1 = p1,
+                paragraph2 = "",
+                matchedSubject = chunk.subject,
+                matchedChapter = chunk.chapter,
+                matchedTopic = chunk.topic,
+                confidenceScore = 98.0,
+                isFollowUp = true
+            )
+        }
 
         if (isShortenQuery(cleaned) || cleaned.contains("short") || cleaned.contains("brief")) {
             return buildShortenedResponse(chunk)
@@ -4484,6 +4759,20 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
         tokens: List<String>,
         chunk: KnowledgeChunk
     ): Double {
+        val isJoinChunk = chunk.chapter.contains("JOIN", ignoreCase = true) || chunk.topic.contains("JOIN", ignoreCase = true)
+        if (isJoinChunk) {
+            val hasSqlContext = cleanQuery.contains("sql") || cleanQuery.contains("database") ||
+                    cleanQuery.contains("table") || cleanQuery.contains("query") ||
+                    cleanQuery.contains("inner join") || cleanQuery.contains("left join") ||
+                    cleanQuery.contains("right join") || cleanQuery.contains("cross join") ||
+                    cleanQuery.contains("outer join") || cleanQuery.contains("join on")
+            if (!hasSqlContext) return 0.0
+            val falsePatterns = listOf("right now", "all right", "right here", "add subject", "join class", "join meeting")
+            for (p in falsePatterns) {
+                if (cleanQuery.contains(p) && !cleanQuery.contains("right join")) return 0.0
+            }
+        }
+
         var score = 0.0
         var matchedConceptTokens = 0
 

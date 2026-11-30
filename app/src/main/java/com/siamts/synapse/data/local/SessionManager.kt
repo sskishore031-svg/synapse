@@ -192,6 +192,14 @@ class SessionManager private constructor(context: Context) {
         }
     }
 
+    /** Returns the active user's integer ID (from DataStore). Returns 0 if not logged in. */
+    suspend fun getUserId(): Int {
+        return try {
+            val prefs = dataStore.data.first()
+            prefs[KEY_USER_ID] ?: 0
+        } catch (_: Exception) { 0 }
+    }
+
     suspend fun updateUserName(name: String) {
         if (name.isBlank()) return
         dataStore.edit { preferences ->
@@ -338,6 +346,7 @@ class SessionManager private constructor(context: Context) {
 
     /**
      * Clears active session state upon user logout while preserving persistent local user data.
+     * Also wipes in-memory lesson/chat progress caches so the next user starts fresh.
      */
     suspend fun clearSession() {
         cachedIsLoggedIn = false
@@ -352,7 +361,15 @@ class SessionManager private constructor(context: Context) {
             preferences.remove(KEY_USER_BIO)
             preferences.remove(KEY_USER_PHOTO_URL)
             preferences.remove(KEY_USER_INTERESTS)
+            // Reset streak so the new user starts at 0
+            preferences[KEY_STUDY_STREAK] = 0
+            preferences.remove(KEY_LAST_ACTIVE_DATE)
         }
+        // Wipe in-memory lesson progress cache so the next logged-in user sees only their own data
+        try {
+            val db = com.siamts.synapse.data.local.QuizLocalDatabase.getInstanceOrNull()
+            db?.clearInMemoryProgressCache()
+        } catch (_: Throwable) {}
     }
 
     fun getAuthTokenCached(): String? = cachedAuthToken

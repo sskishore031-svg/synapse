@@ -134,6 +134,9 @@ fun AiTutorScreen(
     onNavigateToNotes: (() -> Unit)? = null,
     onNavigateToProfile: (() -> Unit)? = null,
     onNavigateToProgress: (() -> Unit)? = null,
+    onNavigateToMistakeVault: (() -> Unit)? = null,
+    onNavigateToSettings: (() -> Unit)? = null,
+    onNavigateToNotifications: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -188,6 +191,15 @@ fun AiTutorScreen(
                 }
                 is AiUiAction.NavigateToProgress -> {
                     onNavigateToProgress?.invoke()
+                }
+                is AiUiAction.NavigateToMistakeVault -> {
+                    onNavigateToMistakeVault?.invoke()
+                }
+                is AiUiAction.NavigateToSettings -> {
+                    onNavigateToSettings?.invoke()
+                }
+                is AiUiAction.NavigateToNotifications -> {
+                    onNavigateToNotifications?.invoke()
                 }
                 is AiUiAction.ShowProgressSummary -> {
                     Toast.makeText(
@@ -258,6 +270,9 @@ fun AiTutorScreen(
             },
             onSelectQuizOption = { optionKey ->
                 viewModel.submitQuizAnswer(optionKey)
+            },
+            onSelectQuizLauncherChip = { chip ->
+                viewModel.onSelectQuizLauncherChip(chip)
             },
             onSaveQuizScoreAndMistakes = { message ->
                 viewModel.saveQuizScorecardAndMistakes(message)
@@ -396,6 +411,7 @@ fun AiTutorContent(
     onFormatTwoMark: (ChatMessage) -> Unit = {},
     onFormatFiveMark: (ChatMessage) -> Unit = {},
     onSelectQuizOption: (String) -> Unit = {},
+    onSelectQuizLauncherChip: (QuizLauncherChip) -> Unit = {},
     onSaveQuizScoreAndMistakes: (ChatMessage) -> Unit = {},
     onOpenNotes: () -> Unit = {},
     onBackClick: () -> Unit,
@@ -616,7 +632,8 @@ fun AiTutorContent(
                                         onSaveNote = { onSaveNote(message) },
                                         onElaborate = { onElaborate(message) },
                                         onFormatTwoMark = { onFormatTwoMark(message) },
-                                        onFormatFiveMark = { onFormatFiveMark(message) }
+                                        onFormatFiveMark = { onFormatFiveMark(message) },
+                                        onChipClick = onSelectQuizLauncherChip
                                     )
                                 }
                             }

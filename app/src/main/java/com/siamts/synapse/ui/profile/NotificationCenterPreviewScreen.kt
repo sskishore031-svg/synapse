@@ -151,16 +151,12 @@ fun NotificationCenterPreviewScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val headerTextColor = if (isDark) Color(0xFFF5F6FA) else Color(0xFF11131A)
-                    val headerButtonBg = if (isDark) SurfacePanelElevated else Color.White
 
                     IconButton(
                         onClick = onBackClick,
-                        modifier = Modifier
-                            .size(38.dp)
-                            .background(headerButtonBg, CircleShape)
-                            .border(1.dp, if (isDark) SurfaceBorder else Color(0xFFE2E8F0), CircleShape)
+                        modifier = Modifier.size(36.dp)
                     ) {
-                        Text(text = "←", color = headerTextColor, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text(text = "←", color = headerTextColor, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     }
 
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {

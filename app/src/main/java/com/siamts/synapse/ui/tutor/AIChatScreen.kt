@@ -19,6 +19,9 @@ fun AIChatScreen(
     onNavigateToNotes: (() -> Unit)? = null,
     onNavigateToProfile: (() -> Unit)? = null,
     onNavigateToProgress: (() -> Unit)? = null,
+    onNavigateToMistakeVault: (() -> Unit)? = null,
+    onNavigateToSettings: (() -> Unit)? = null,
+    onNavigateToNotifications: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     AiTutorScreen(
@@ -31,6 +34,9 @@ fun AIChatScreen(
         onNavigateToNotes = onNavigateToNotes,
         onNavigateToProfile = onNavigateToProfile,
         onNavigateToProgress = onNavigateToProgress,
+        onNavigateToMistakeVault = onNavigateToMistakeVault,
+        onNavigateToSettings = onNavigateToSettings,
+        onNavigateToNotifications = onNavigateToNotifications,
         modifier = modifier,
     )
 }

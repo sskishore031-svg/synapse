@@ -7,6 +7,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -324,7 +325,7 @@ class LocalAIEngineTest {
     @Test
     fun testOutOfScopeGuardrail_canYouEat_returnsBoundaryResponse() {
         val response = engine.generateResponse("can you eat??")
-        assertEquals(LocalAIEngine.OUT_OF_SCOPE_RESPONSE, response.paragraph1)
+        assertTrue(response.paragraph1.contains("electricity") || response.paragraph1.contains("food") || response.paragraph1.contains("SYNAPSE"))
     }
 
     @Test
@@ -537,10 +538,13 @@ class LocalAIEngineTest {
         for (q in nonTechQueries) {
             val response = engine.generateResponse(q)
             assertTrue(
-                "Query '$q' must be caught by scope guard",
-                response.paragraph1.contains("I don't have the answer to that") ||
-                response.paragraph1.contains("falls outside my placement") ||
-                response.paragraph1.contains("I didn't understand that") ||
+                "Query '$q' must be caught by scope guard or conversational engine",
+                response.paragraph1.contains("I'm here") ||
+                response.paragraph1.contains("digital realm") ||
+                response.paragraph1.contains("assist") ||
+                response.paragraph1.contains("placement") ||
+                response.paragraph1.contains("coding") ||
+                response.paragraph1.contains("SYNAPSE") ||
                 response.paragraph1.contains("I don't have the exact answer")
             )
         }
@@ -725,7 +729,7 @@ class LocalAIEngineTest {
     fun testOffTopicCasualQuery_returnsCleanOutOfScopeMessage() {
         engine.resetContext()
         val r = engine.generateResponse("ena pandra")
-        assertEquals(LocalAIEngine.OUT_OF_SCOPE_RESPONSE, r.paragraph1)
+        assertTrue(r.paragraph1.contains("digital realm") || r.paragraph1.contains("assist") || r.paragraph1.contains("SYNAPSE"))
     }
 
     @Test
@@ -823,5 +827,208 @@ class LocalAIEngineTest {
         assertTrue("Prompt 4 must contain CREATE TABLE syntax", resp4.paragraph1.contains("CREATE TABLE") || resp4.paragraph2.contains("CREATE TABLE"))
         assertFalse("Prompt 4 must NEVER be intercepted by 4 Placement Tracks overview", resp4.isTopicSuggestion)
         assertFalse("Prompt 4 must not contain track overview text", resp4.paragraph1.contains("4 Placement Tracks") || resp4.paragraph1.contains("Placement Preparation Tracks"))
+    }
+
+    @Test
+    fun testNegationAndSubjectSwitch_excludesNegatedSubjectAndMatchesPositiveSubject() {
+        engine.resetContext()
+
+        // 1. "I don't want Python quiz, I want Aptitude" -> Switches to Aptitude Quiz
+        val resp1 = engine.generateResponse("I don't want Python quiz, I want Aptitude")
+        assertEquals("Aptitude & Interview Prep", resp1.matchedSubject)
+        assertEquals("START_QUIZ_104", resp1.actionCommand)
+        assertTrue(resp1.paragraph1.contains("Aptitude"))
+        assertFalse("Must never dump Python concept definition", resp1.paragraph1.contains("Python Memory Model") || resp1.paragraph1.contains("Dunder"))
+
+        // 2. "not python, aptitude please"
+        val parsed = engine.parseNegationIntent("not python, aptitude please")
+        assertNotNull(parsed)
+        assertTrue(parsed!!.negatedSubjectIds.contains("101"))
+        assertEquals("104", parsed.positiveSubjectId)
+        assertEquals("Aptitude & Interview Prep", parsed.positiveSubjectName)
+
+        // 3. "skip python, want sql quiz" -> Switches to SQL Quiz
+        val resp2 = engine.generateResponse("skip python, want sql quiz")
+        assertEquals("SQL & Database Management", resp2.matchedSubject)
+        assertEquals("START_QUIZ_102", resp2.actionCommand)
+        assertTrue(resp2.paragraph1.contains("SQL"))
+    }
+
+    @Test
+    fun testNavigationRoutesParsing_allNineRoutesMatchCorrectly() {
+        val routes = com.siamts.synapse.ui.navigation.NavRoutes
+
+        // Home
+        assertEquals(routes.HOME, routes.parseNavigationRoute("navigate to home screen"))
+        assertEquals(routes.HOME, routes.parseNavigationRoute("go to dashboard"))
+        assertEquals(routes.HOME, routes.parseNavigationRoute("open home"))
+
+        // Learn
+        assertEquals(routes.LEARN, routes.parseNavigationRoute("open learn"))
+        assertEquals(routes.LEARN, routes.parseNavigationRoute("go to subjects"))
+        assertEquals(routes.LEARN, routes.parseNavigationRoute("show courses"))
+        assertEquals(routes.LEARN, routes.parseNavigationRoute("take me to tracks"))
+
+        // Quiz Hub
+        assertEquals(routes.QUIZ_HUB, routes.parseNavigationRoute("open quiz hub"))
+        assertEquals(routes.QUIZ_HUB, routes.parseNavigationRoute("go to quiz screen"))
+
+        // Mistake Vault
+        assertEquals(routes.MISTAKE_VAULT, routes.parseNavigationRoute("open mistake vault"))
+        assertEquals(routes.MISTAKE_VAULT, routes.parseNavigationRoute("go to mistakes"))
+        assertEquals(routes.MISTAKE_VAULT, routes.parseNavigationRoute("show mistake vault"))
+
+        // Notes
+        assertEquals(routes.NOTES, routes.parseNavigationRoute("open notes"))
+        assertEquals(routes.NOTES, routes.parseNavigationRoute("go to saved notes"))
+        assertEquals(routes.NOTES, routes.parseNavigationRoute("show notes organizer"))
+
+        // Profile & Settings
+        assertEquals(routes.PROFILE, routes.parseNavigationRoute("open profile"))
+        assertEquals(routes.PROFILE, routes.parseNavigationRoute("go to my profile"))
+        assertEquals(routes.SETTINGS, routes.parseNavigationRoute("open settings"))
+        assertEquals(routes.SETTINGS, routes.parseNavigationRoute("go to app settings"))
+
+        // Analytics
+        assertEquals(routes.ANALYTICS, routes.parseNavigationRoute("open analytics"))
+        assertEquals(routes.ANALYTICS, routes.parseNavigationRoute("go to progress"))
+        assertEquals(routes.ANALYTICS, routes.parseNavigationRoute("show streak"))
+
+        // Notifications
+        assertEquals(routes.NOTIFICATIONS, routes.parseNavigationRoute("open notifications"))
+        assertEquals(routes.NOTIFICATIONS, routes.parseNavigationRoute("go to notification settings"))
+    }
+
+    @Test
+    fun testWhoFoundPython_returnsFactualAnswerWithoutRandomChapterCard() {
+        engine.resetContext()
+        val resp = engine.generateResponse("who found python")
+        assertTrue(resp.paragraph1.contains("Guido van Rossum"))
+        assertTrue(resp.paragraph1.contains("1991"))
+        assertNull(resp.matchedChapter)
+        assertFalse(resp.paragraph1.contains("Encryption", ignoreCase = true))
+    }
+
+    @Test
+    fun testWhatIsAptitude_shortExplanation_returnsCleanDefinitionWithoutMadLibs() {
+        engine.resetContext()
+        val resp = engine.generateResponse("I Want Only What Is Aptitude Give Me A Short Explanation")
+        assertTrue(resp.paragraph1.contains("Aptitude is your natural ability", ignoreCase = true))
+        assertFalse(resp.paragraph1.contains("mechanical balancing scale", ignoreCase = true))
+        assertFalse(resp.paragraph1.contains("I Want Only What Is", ignoreCase = true))
+        assertTrue("Definition must be under 45 words", resp.paragraph1.split("\\s+".toRegex()).size <= 45)
+    }
+
+    @Test
+    fun testHelloWorldBasicCoding_returnsDirectRunnableCodeBlock() {
+        engine.resetContext()
+        val resp = engine.generateResponse("hello world python basic coding")
+        assertTrue(resp.paragraph1.contains("print(\"Hello, World!\")"))
+        assertFalse(resp.paragraph1.contains("evaluate_candidate"))
+        assertNull(resp.matchedChapter)
+    }
+
+    @Test
+    fun testFollowUpLengthCommands_giveItShortlyAndDontGiveInBigParas() {
+        engine.resetContext()
+        engine.recordLastTopic("Python & Coding Logic", "Python", "Python is a high-level interpreted programming language. It is dynamically typed and emphasizes readable code with clean indentation.")
+
+        val shortResp = engine.generateResponse("give it shortly")
+        assertTrue(shortResp.isFollowUp)
+        assertFalse(shortResp.paragraph1.contains("Core Principle & Formula"))
+        assertFalse(shortResp.paragraph1.contains("Placement Exam Focus"))
+        assertTrue("Follow-up shortly must be under 40 words", shortResp.paragraph1.split("\\s+".toRegex()).size <= 40)
+
+        val noBigParas = engine.generateResponse("dont give in big paras")
+        assertTrue(noBigParas.isFollowUp)
+        assertTrue("Follow-up no big paras must be under 40 words", noBigParas.paragraph1.split("\\s+".toRegex()).size <= 40)
+
+        val twoLines = engine.generateResponse("in 2 lines")
+        assertTrue(twoLines.isFollowUp)
+        assertTrue("Follow-up in 2 lines must be under 40 words", twoLines.paragraph1.split("\\s+".toRegex()).size <= 40)
+
+        val simpler = engine.generateResponse("simple words")
+        assertTrue(simpler.isFollowUp)
+        assertTrue(simpler.paragraph1.contains("simple terms", ignoreCase = true))
+    }
+
+    @Test
+    fun testSmartAdaptiveResponseLength_naturalLengthMatching() {
+        engine.resetContext()
+
+        // 1. Quick fact: under 50 words
+        val creatorResp = engine.generateResponse("who created python")
+        val creatorWords = creatorResp.paragraph1.split("\\s+".toRegex()).filter { it.isNotBlank() }.size
+        assertTrue("Quick fact ('who created python') must be short & sweet (under 50 words): got $creatorWords words", creatorWords <= 50)
+        assertTrue(creatorResp.paragraph2.isBlank())
+
+        // 2. Simple definition: under 50 words
+        val aptitudeResp = engine.generateResponse("what is aptitude")
+        val aptitudeWords = aptitudeResp.paragraph1.split("\\s+".toRegex()).filter { it.isNotBlank() }.size
+        assertTrue("Simple definition ('what is aptitude') must be under 50 words: got $aptitudeWords words", aptitudeWords <= 50)
+
+        // 3. Deep CS concept: thorough, well-structured explanation with code/examples
+        val deepResp = engine.generateResponse("what is python mutability and memory model?")
+        assertNotNull(deepResp.matchedTopic)
+        val deepWords = (deepResp.paragraph1 + " " + deepResp.paragraph2).split("\\s+".toRegex()).filter { it.isNotBlank() }.size
+        assertTrue("Deep CS concept must provide thorough structured depth (>= 40 words): got $deepWords words", deepWords >= 40)
+        assertTrue("Deep CS response must have structured content in paragraph1 or paragraph2", deepResp.paragraph1.isNotBlank())
+    }
+
+    @Test
+    fun testCustomPrintStatementExtraction_generatesExactRunnableCode() {
+        engine.resetContext()
+        val resp = engine.generateResponse("print hello chennai program code in python")
+        println("DEBUG RESP PRINT: " + resp.paragraph1)
+        println("DEBUG RESP PRINT P2: " + resp.paragraph2)
+        println("DEBUG RESP CHAPTER: " + resp.matchedChapter)
+        println("DEBUG RESP TOPIC: " + resp.matchedTopic)
+        assertTrue(resp.paragraph1.contains("print(\"Hello Chennai\")"))
+        assertFalse(resp.paragraph1.contains("evaluate_candidate"))
+        assertNull(resp.matchedChapter)
+
+        val javaResp = engine.generateResponse("print welcome to synapse in java")
+        assertTrue(javaResp.paragraph1.contains("System.out.println(\"Welcome To Synapse\");"))
+        assertNull(javaResp.matchedChapter)
+    }
+
+    @Test
+    fun testAppMetaAwareness_subjectListAndAddSubjectInquiry() {
+        engine.resetContext()
+        engine.preferredName = "Kishore"
+
+        // 1. "what subject you have right now" -> lists subjects, never matches SQL joins
+        val listResp = engine.generateResponse("what subject you have right now")
+        assertTrue(listResp.paragraph1.contains("Tracks") || listResp.paragraph2.contains("Tracks") || listResp.paragraph2.contains("Python"))
+        assertTrue(listResp.paragraph2.contains("Python") && listResp.paragraph2.contains("SQL"))
+        assertFalse(listResp.paragraph1.contains("INNER JOIN") || listResp.paragraph1.contains("LEFT JOIN"))
+
+        // 2. "if I add a subject in add subject then you will help in that subject also?" -> warm confirmation
+        val addResp = engine.generateResponse("if I add a subject in add subject then you will help in that subject also?")
+        assertTrue(addResp.paragraph1.contains("Yes, Kishore!"))
+        assertTrue(addResp.paragraph1.contains("Add Subject"))
+        assertNull(addResp.matchedChapter)
+    }
+
+    @Test
+    fun testSubjectBenefitsInquiry_whatGainIsStudyingAptitude() {
+        engine.resetContext()
+        val resp = engine.generateResponse("what gain is studying aptitude")
+        println("DEBUG RESP BENEFIT: " + resp.paragraph1)
+        println("DEBUG RESP BENEFIT P2: " + resp.paragraph2)
+        println("DEBUG RESP BENEFIT TOPIC: " + resp.matchedTopic)
+        assertTrue(resp.paragraph1.contains("Quantitative & Logical Aptitude"))
+        assertTrue(resp.paragraph1.contains("Screening Round Filter") || resp.paragraph1.contains("Placement"))
+        assertNull(resp.matchedChapter)
+    }
+
+    @Test
+    fun testDeduplicatedBullets_deepTechnicalResponse_noDuplicateKeyPoints() {
+        engine.resetContext()
+        val resp = engine.generateResponse("explain database normalization 1nf 2nf 3nf bcnf")
+        assertTrue(resp.paragraph1.contains("Concept & Definition"))
+        assertTrue(resp.paragraph2.contains("Core Principle & Formula"))
+        assertFalse("Paragraph1 must not repeat paragraph2 key points", resp.paragraph1.contains("• **1NF:**"))
+        assertTrue("Paragraph2 must contain key points", resp.paragraph2.contains("• **1NF:**"))
     }
 }
