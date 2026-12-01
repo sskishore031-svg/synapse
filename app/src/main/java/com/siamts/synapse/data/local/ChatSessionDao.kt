@@ -20,6 +20,7 @@ data class ChatSessionEntity(
 data class ChatMessageEntity(
     val id: String = UUID.randomUUID().toString(),
     val sessionId: String,
+    val userId: Int = 1,
     val senderName: String = "SYNAPSE AI",
     val text: String,
     val timeAgo: String = "Just now",
@@ -54,10 +55,11 @@ data class ChatMessageEntity(
     }
 
     companion object {
-        fun fromChatMessage(sessionId: String, msg: ChatMessage): ChatMessageEntity {
+        fun fromChatMessage(sessionId: String, msg: ChatMessage, userId: Int = 1): ChatMessageEntity {
             return ChatMessageEntity(
                 id = msg.id,
                 sessionId = sessionId,
+                userId = userId,
                 senderName = msg.senderName,
                 text = msg.text,
                 timeAgo = msg.timeAgo,
