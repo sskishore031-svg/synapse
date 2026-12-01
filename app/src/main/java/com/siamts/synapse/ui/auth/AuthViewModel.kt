@@ -108,10 +108,21 @@ class AuthViewModel(
                 val user = response?.user
                 val token = response?.token
 
+                // Reset previous account's pull/cache state and hydrate the new user's progress from MySQL
+                com.siamts.synapse.data.local.UserProgressSyncManager.resetPullCache()
+                try {
+                    com.siamts.synapse.data.local.QuizLocalDatabase.getInstanceOrNull()?.clearInMemoryProgressCache()
+                } catch (_: Throwable) {}
+
                 // Persist session to DataStore Preferences
                 val manager = sessionManager ?: SessionManager.getInstanceOrNull()
                 if (user != null) {
                     manager?.saveSession(user, token)
+                    com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
+                        userId = user.id,
+                        email = user.email,
+                        forceRefresh = true
+                    )
                 }
 
                 _uiState.update {
@@ -209,6 +220,12 @@ class AuthViewModel(
                 val user = response?.user
                 val token = response?.token
 
+                // Brand-new signup starts with a clean empty slate
+                com.siamts.synapse.data.local.UserProgressSyncManager.resetPullCache()
+                try {
+                    com.siamts.synapse.data.local.QuizLocalDatabase.getInstanceOrNull()?.clearInMemoryProgressCache()
+                } catch (_: Throwable) {}
+
                 // Persist session into DataStore Preferences
                 val manager = sessionManager ?: SessionManager.getInstanceOrNull()
                 if (user != null) {
@@ -252,12 +269,23 @@ class AuthViewModel(
     ) = onSignup(name, email, phone, password, confirmPassword, onSuccess)
 
     /**
-     * Clears user session and resets UI state upon logout.
+     * Pushes current user's progress to MySQL, clears user session, and resets UI state upon logout.
      * Also wipes in-memory caches so the next user starts fresh.
      */
     fun logout(onLoggedOut: () -> Unit = {}) {
         viewModelScope.launch {
             val manager = sessionManager ?: SessionManager.getInstanceOrNull()
+            // Save the departing user's latest progress to MySQL before clearing their session
+            try {
+                val activeUser = manager?.getSessionUser()
+                if (activeUser != null && activeUser.id > 0) {
+                    com.siamts.synapse.data.local.UserProgressSyncManager.pushFullProgress(
+                        userId = activeUser.id,
+                        email = activeUser.email
+                    )
+                }
+            } catch (_: Throwable) {}
+            com.siamts.synapse.data.local.UserProgressSyncManager.resetPullCache()
             manager?.clearSession()
             // Wipe the in-memory progress/quiz/session caches immediately on logout
             try {
