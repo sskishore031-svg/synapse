@@ -27,21 +27,51 @@ class NotesHomeViewModel(
     private val _uiState = MutableStateFlow(NotesHomeUiState())
     val uiState: StateFlow<NotesHomeUiState> = _uiState.asStateFlow()
 
+    private var notesObserveJob: kotlinx.coroutines.Job? = null
+    private var lastObservedUserId: Int = -1
+
     init {
         observeLiveNotes()
         loadNotesSummary()
+        observeUserSession()
     }
 
-    private fun observeLiveNotes() {
+    private fun observeUserSession() {
+        val manager = sessionManager ?: SessionManager.getInstanceOrNull() ?: return
+        viewModelScope.launch {
+            manager.sessionStateFlow.collect { sessionState ->
+                when (sessionState) {
+                    is com.siamts.synapse.data.local.AuthSessionState.Authenticated -> {
+                        val uid = sessionState.user.id
+                        if (uid > 0 && uid != lastObservedUserId) {
+                            lastObservedUserId = uid
+                            _uiState.value = NotesHomeUiState(isLoading = true)
+                            observeLiveNotes(uid)
+                            loadNotesSummary()
+                        }
+                    }
+                    is com.siamts.synapse.data.local.AuthSessionState.Unauthenticated -> {
+                        lastObservedUserId = -1
+                        notesObserveJob?.cancel()
+                        _uiState.value = NotesHomeUiState()
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun observeLiveNotes(explicitUserId: Int? = null) {
         val dao = try {
             SynapseDatabase.getNotesDao()
         } catch (_: Throwable) {
             null
         } ?: return
 
-        viewModelScope.launch {
+        notesObserveJob?.cancel()
+        notesObserveJob = viewModelScope.launch {
             val user = sessionManager?.getSessionUser()
-            val userId = user?.id ?: 1
+            val userId = explicitUserId ?: (user?.id ?: 1)
             dao.observeAllNotes(userId).collect { roomNotes ->
                 val mappedRoomNotes = roomNotes.map { entity ->
                     val cleanSub = com.siamts.synapse.data.local.TrackMapping.formatSubjectDisplayName(entity.trackName ?: entity.subjectId)
