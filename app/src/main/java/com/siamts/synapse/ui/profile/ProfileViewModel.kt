@@ -34,12 +34,19 @@ class ProfileViewModel(
         observeSessionChanges()
     }
 
+    private var lastObservedUserId: Int = -1
+
     private fun observeSessionChanges() {
         viewModelScope.launch {
             val manager = sessionManager ?: SessionManager.getInstanceOrNull()
             manager?.sessionStateFlow?.collect { sessionState ->
                 if (sessionState is com.siamts.synapse.data.local.AuthSessionState.Authenticated) {
                     val user = sessionState.user
+                    val switched = user.id > 0 && user.id != lastObservedUserId
+                    if (switched) {
+                        lastObservedUserId = user.id
+                        _uiState.update { it.copy(achievementsCount = "0 badges", errorMessage = null) }
+                    }
                     applyUserData(
                         id = user.id,
                         name = user.name.ifBlank { "Student" },
@@ -51,6 +58,12 @@ class ProfileViewModel(
                         studyGoal = user.studyGoal ?: "25 min / day",
                         photoUrl = user.photoUrl
                     )
+                    if (switched) {
+                        fetchRemoteProfile(userId = user.id, email = user.email.ifBlank { null })
+                    }
+                } else if (sessionState is com.siamts.synapse.data.local.AuthSessionState.Unauthenticated) {
+                    lastObservedUserId = -1
+                    _uiState.value = ProfileUiState()
                 }
             }
         }
@@ -146,16 +159,22 @@ class ProfileViewModel(
             }
 
             val currentId = _uiState.value.userId.takeIf { it > 0 }
+                ?: sessionManager?.getUserId()?.takeIf { it > 0 }
             val photoFile: File? = if (isLocalPhoto) {
-                resolveFileFromUri(photoUri!!)
+                resolveFileFromUri(photoUri!!, currentId ?: 1)
             } else {
                 null
             }
+            val localPhotoPersistUri = photoFile?.let { Uri.fromFile(it).toString() }
+                ?: RetrofitClient.formatPhotoUrl(photoUri)
+                ?: photoUri
 
             if (removePhoto) {
                 sessionManager?.updateUserPhoto(null)
-            } else if (!photoUri.isNullOrBlank()) {
-                sessionManager?.updateUserPhoto(photoUri)
+                _uiState.update { it.copy(profilePhotoUri = null) }
+            } else if (!localPhotoPersistUri.isNullOrBlank()) {
+                sessionManager?.updateUserPhoto(localPhotoPersistUri)
+                _uiState.update { it.copy(profilePhotoUri = localPhotoPersistUri) }
             }
 
             val result = if (photoFile != null || removePhoto) {
@@ -182,7 +201,17 @@ class ProfileViewModel(
             }
 
             result.onSuccess { updated ->
-                applyRemoteProfile(updated)
+                val serverPhoto = updated.photoUrl ?: updated.profilePhoto ?: updated.avatarUrl ?: updated.profileImage
+                val effectiveProfile = if (!removePhoto && serverPhoto.isNullOrBlank() && !localPhotoPersistUri.isNullOrBlank()) {
+                    updated.copy(
+                        photoUrl = localPhotoPersistUri,
+                        profilePhoto = localPhotoPersistUri,
+                        avatarUrl = localPhotoPersistUri
+                    )
+                } else {
+                    updated
+                }
+                applyRemoteProfile(effectiveProfile, allowClearingPhoto = removePhoto)
                 _uiState.update {
                     it.copy(
                         isUpdating = false,
@@ -193,8 +222,8 @@ class ProfileViewModel(
                 }
                 onComplete?.invoke(true)
             }.onFailure { error ->
-                if (!photoUri.isNullOrBlank() && !removePhoto) {
-                    _uiState.update { it.copy(profilePhotoUri = photoUri) }
+                if (!localPhotoPersistUri.isNullOrBlank() && !removePhoto) {
+                    _uiState.update { it.copy(profilePhotoUri = localPhotoPersistUri) }
                 } else if (removePhoto) {
                     _uiState.update { it.copy(profilePhotoUri = null) }
                 }
@@ -242,6 +271,14 @@ class ProfileViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isUpdating = true, isUploadingPhoto = true, errorMessage = null) }
             val currentId = _uiState.value.userId.takeIf { it > 0 }
+                ?: sessionManager?.getUserId()?.takeIf { it > 0 }
+            runCatching {
+                val context = SynapseApplication.getAppContext()
+                val uid = currentId ?: 1
+                File(context.filesDir, "avatars/avatar_$uid.jpg").delete()
+            }
+            sessionManager?.updateUserPhoto(null)
+            _uiState.update { it.copy(profilePhotoUri = null) }
             val result = repository.uploadProfilePhoto(
                 userId = currentId,
                 email = _uiState.value.userEmail.takeIf { it.isNotBlank() },
@@ -252,7 +289,7 @@ class ProfileViewModel(
                 removePhoto = true
             )
             result.onSuccess { updated ->
-                applyRemoteProfile(updated)
+                applyRemoteProfile(updated, allowClearingPhoto = true)
                 _uiState.update {
                     it.copy(
                         profilePhotoUri = null,
@@ -342,30 +379,46 @@ class ProfileViewModel(
     fun logout(onLoggedOut: () -> Unit = {}) {
         viewModelScope.launch {
             val manager = sessionManager ?: SessionManager.getInstanceOrNull()
+            try {
+                val activeUser = manager?.getSessionUser()
+                if (activeUser != null && activeUser.id > 0) {
+                    com.siamts.synapse.data.local.UserProgressSyncManager.pushFullProgress(
+                        userId = activeUser.id,
+                        email = activeUser.email
+                    )
+                }
+            } catch (_: Throwable) {}
+            com.siamts.synapse.data.local.UserProgressSyncManager.resetPullCache()
             manager?.clearSession()
             _uiState.update { ProfileUiState() }
             onLoggedOut()
         }
     }
 
-    private fun resolveFileFromUri(uriString: String): File? {
+    private fun resolveFileFromUri(uriString: String, explicitUserId: Int = 0): File? {
         return try {
             val context = SynapseApplication.getAppContext()
             val avatarsDir = File(context.filesDir, "avatars").apply { if (!exists()) mkdirs() }
-            val userId = _uiState.value.userId.takeIf { it > 0 } ?: 1
+            val userId = explicitUserId.takeIf { it > 0 } ?: _uiState.value.userId.takeIf { it > 0 } ?: 1
             val permanentAvatar = File(avatarsDir, "avatar_$userId.jpg")
 
-            if (uriString.startsWith("file://", ignoreCase = true)) {
-                val path = java.net.URI(uriString).path
+            if (uriString.startsWith("file:", ignoreCase = true)) {
+                val path = runCatching { java.net.URI(uriString).path }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: ("/" + uriString.removePrefix("file://").removePrefix("file:").trimStart('/'))
                 val file = File(path)
-                if (file.exists() && file.isFile) {
-                    file.copyTo(permanentAvatar, overwrite = true)
+                if (file.exists() && file.isFile && file.length() > 0L) {
+                    if (file.absolutePath != permanentAvatar.absolutePath) {
+                        file.copyTo(permanentAvatar, overwrite = true)
+                    }
                     return permanentAvatar
                 }
             }
             val rawFile = File(uriString)
-            if (rawFile.exists() && rawFile.isFile) {
-                rawFile.copyTo(permanentAvatar, overwrite = true)
+            if (rawFile.exists() && rawFile.isFile && rawFile.length() > 0L) {
+                if (rawFile.absolutePath != permanentAvatar.absolutePath) {
+                    rawFile.copyTo(permanentAvatar, overwrite = true)
+                }
                 return permanentAvatar
             }
             if (uriString.startsWith("content://", ignoreCase = true)) {
@@ -388,13 +441,16 @@ class ProfileViewModel(
         }
     }
 
-    private fun applyRemoteProfile(profile: UserProfileDto) {
+    private fun applyRemoteProfile(profile: UserProfileDto, allowClearingPhoto: Boolean = false) {
         val effectiveName = profile.name.ifBlank { _uiState.value.userName }
         val initials = computeInitials(effectiveName)
         val effectivePhoto = profile.photoUrl ?: profile.profilePhoto ?: profile.avatarUrl ?: profile.profileImage
         val formattedPhoto = RetrofitClient.formatPhotoUrl(effectivePhoto)
-        viewModelScope.launch {
-            sessionManager?.updateUserPhoto(formattedPhoto)
+        val finalPhoto = if (allowClearingPhoto) formattedPhoto else (formattedPhoto ?: _uiState.value.profilePhotoUri)
+        if (allowClearingPhoto || !formattedPhoto.isNullOrBlank()) {
+            viewModelScope.launch {
+                sessionManager?.updateUserPhoto(finalPhoto)
+            }
         }
         _uiState.update { current ->
             current.copy(
@@ -411,7 +467,7 @@ class ProfileViewModel(
                 languageText = profile.preferredLanguage ?: current.languageText,
                 interests = if (profile.interests.isNotEmpty()) profile.interests else current.interests,
                 notificationsEnabled = profile.notificationsEnabled,
-                profilePhotoUri = formattedPhoto
+                profilePhotoUri = finalPhoto
             )
         }
     }
