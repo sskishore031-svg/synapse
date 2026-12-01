@@ -30,6 +30,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -62,6 +63,27 @@ import com.siamts.synapse.ui.welcome.components.BrainGraphic
  * Renders AI replies directly on the obsidian canvas with generous line height (22.sp),
  * formatted Markdown, and an icon-only action row (Listen, Copy, Save Note, Elaborate).
  */
+fun sanitizeDisplayMath(raw: String): String {
+    if (raw.isEmpty()) return raw
+    return raw
+        .replace("\\(", "")
+        .replace("\\)", "")
+        .replace("\\[", "")
+        .replace("\\]", "")
+        .replace("\\times", "×")
+        .replace("\\div", "÷")
+        .replace("\\approx", "≈")
+        .replace("\\leq", "≤")
+        .replace("\\le", "≤")
+        .replace("\\geq", "≥")
+        .replace("\\ge", "≥")
+        .replace("\\neq", "≠")
+        .replace("\\ne", "≠")
+        .replace("\\cdot", "·")
+        .replace("\\pm", "±")
+        .replace(Regex("\\\\sqrt\\{([^}]+)\\}"), "√($1)")
+}
+
 @Composable
 fun AiMessageCanvas(
     message: ChatMessage,
@@ -124,8 +146,13 @@ fun AiMessageCanvas(
                             )
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                     ) {
+                        val chipLabel = when {
+                            message.matchedTopic.isNullOrBlank() -> message.matchedSubject
+                            message.matchedTopic.equals(message.matchedSubject, ignoreCase = true) -> message.matchedSubject
+                            else -> "${message.matchedSubject} · ${message.matchedTopic}"
+                        }
                         Text(
-                            text = "${message.matchedSubject}${if (message.matchedTopic != null) " · " + message.matchedTopic else ""}",
+                            text = chipLabel,
                             color = Color(0xFF64748B),
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Medium
@@ -157,11 +184,22 @@ fun AiMessageCanvas(
                 NeuralWaveTypingIndicator()
             }
         } else {
-            AiMarkdownText(text = message.text, textColor = textColor)
+            AiMarkdownText(
+                text = sanitizeDisplayMath(message.text),
+                textColor = textColor,
+                cacheKey = "${message.id}_p1"
+            )
 
-            if (!message.paragraph2.isNullOrBlank()) {
+            val dedupedP2 = message.paragraph2?.trim()?.takeIf {
+                it.isNotEmpty() && !message.text.contains(it)
+            }
+            if (dedupedP2 != null) {
                 Spacer(modifier = Modifier.height(10.dp))
-                AiMarkdownText(text = message.paragraph2, textColor = textColor)
+                AiMarkdownText(
+                    text = sanitizeDisplayMath(dedupedP2),
+                    textColor = textColor,
+                    cacheKey = "${message.id}_p2"
+                )
             }
         }
 
@@ -330,16 +368,27 @@ fun AiMessageCanvas(
     }
 }
 
+private sealed interface MarkdownBlock {
+    data class CodeBlock(val code: String) : MarkdownBlock
+    data class BulletBlock(val content: AnnotatedString) : MarkdownBlock
+    data class NumberedBlock(val prefix: String, val content: AnnotatedString) : MarkdownBlock
+    data class HeaderBlock(val content: AnnotatedString) : MarkdownBlock
+    data class ParagraphBlock(val content: AnnotatedString) : MarkdownBlock
+    data object SpacerBlock : MarkdownBlock
+}
+
+private val INLINE_MARKDOWN_REGEX = Regex("""(\*\*(.*?)\*\*|`([^`]+)`)""")
+private val NUMBERED_ITEM_REGEX = Regex("""^\d+\.\s+.*""")
+private val HEADER_PREFIX_REGEX = Regex("""^#+\s*""")
+
 /**
  * Converts text containing Markdown **bold** or `inline code` spans into an [AnnotatedString]
  * with [FontWeight.Bold] or Monospace styling, stripping raw syntax markers.
  */
 fun parseMarkdownAnnotatedString(text: String, baseColor: Color): AnnotatedString {
     return buildAnnotatedString {
-        // Match both **bold** and `code` spans
-        val tokenRegex = Regex("""(\*\*(.*?)\*\*|`([^`]+)`)""")
         var cursor = 0
-        val matches = tokenRegex.findAll(text)
+        val matches = INLINE_MARKDOWN_REGEX.findAll(text)
 
         for (match in matches) {
             if (match.range.first > cursor) {
@@ -378,26 +427,82 @@ fun parseMarkdownAnnotatedString(text: String, baseColor: Color): AnnotatedStrin
     }
 }
 
+private fun parseMarkdownBlocks(text: String, textColor: Color): List<MarkdownBlock> {
+    val blocks = mutableListOf<MarkdownBlock>()
+    val lines = text.split("\n")
+    var inCodeBlock = false
+    val codeBuffer = mutableListOf<String>()
+
+    lines.forEach { line ->
+        val trimmed = line.trim()
+
+        if (trimmed.startsWith("```")) {
+            if (inCodeBlock) {
+                inCodeBlock = false
+                blocks.add(MarkdownBlock.CodeBlock(codeBuffer.joinToString("\n")))
+                codeBuffer.clear()
+            } else {
+                inCodeBlock = true
+            }
+            return@forEach
+        }
+
+        if (inCodeBlock) {
+            codeBuffer.add(line)
+            return@forEach
+        }
+
+        if (trimmed.isBlank()) {
+            blocks.add(MarkdownBlock.SpacerBlock)
+            return@forEach
+        }
+
+        when {
+            trimmed.startsWith("* ") || trimmed.startsWith("• ") || trimmed.startsWith("- ") -> {
+                val rawBulletContent = trimmed.removePrefix("* ").removePrefix("• ").removePrefix("- ").trim()
+                blocks.add(MarkdownBlock.BulletBlock(parseMarkdownAnnotatedString(rawBulletContent, textColor)))
+            }
+            NUMBERED_ITEM_REGEX.matches(trimmed) -> {
+                val dotIndex = trimmed.indexOf(". ")
+                val prefix = trimmed.substring(0, dotIndex + 2)
+                val numContent = trimmed.substring(dotIndex + 2).trim()
+                blocks.add(MarkdownBlock.NumberedBlock(prefix, parseMarkdownAnnotatedString(numContent, textColor)))
+            }
+            trimmed.startsWith("#") -> {
+                val headerContent = trimmed.replace(HEADER_PREFIX_REGEX, "")
+                blocks.add(MarkdownBlock.HeaderBlock(parseMarkdownAnnotatedString(headerContent, textColor)))
+            }
+            else -> {
+                blocks.add(MarkdownBlock.ParagraphBlock(parseMarkdownAnnotatedString(trimmed, textColor)))
+            }
+        }
+    }
+
+    if (inCodeBlock && codeBuffer.isNotEmpty()) {
+        blocks.add(MarkdownBlock.CodeBlock(codeBuffer.joinToString("\n")))
+    }
+    return blocks
+}
+
 /**
  * Formats Markdown bold headers, numbered points, and bullet items with comfortable 22.sp line height.
- * Accurately parses bold text, code snippets, and replaces raw asterisks with clean bullet dots.
+ * Caches parsed blocks via [remember] keyed on [cacheKey] and [text] so scrolled messages never re-parse.
  */
 @Composable
-fun AiMarkdownText(text: String, textColor: Color, modifier: Modifier = Modifier) {
-    val lines = text.split("\n")
+fun AiMarkdownText(
+    text: String,
+    textColor: Color,
+    modifier: Modifier = Modifier,
+    cacheKey: String = ""
+) {
+    val parsedBlocks = remember(cacheKey, text, textColor) {
+        parseMarkdownBlocks(text, textColor)
+    }
+
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        var inCodeBlock = false
-        val codeBuffer = mutableListOf<String>()
-
-        lines.forEach { line ->
-            val trimmed = line.trim()
-
-            if (trimmed.startsWith("```")) {
-                if (inCodeBlock) {
-                    // Close code block and render
-                    inCodeBlock = false
-                    val codeContent = codeBuffer.joinToString("\n")
-                    codeBuffer.clear()
+        parsedBlocks.forEach { block ->
+            when (block) {
+                is MarkdownBlock.CodeBlock -> {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -406,33 +511,18 @@ fun AiMarkdownText(text: String, textColor: Color, modifier: Modifier = Modifier
                             .padding(12.dp)
                     ) {
                         Text(
-                            text = codeContent,
+                            text = block.code,
                             color = Color(0xFFE2E8F0),
                             fontSize = 13.sp,
                             fontFamily = FontFamily.Monospace,
                             lineHeight = 20.sp
                         )
                     }
-                } else {
-                    inCodeBlock = true
                 }
-                return@forEach
-            }
-
-            if (inCodeBlock) {
-                codeBuffer.add(line)
-                return@forEach
-            }
-
-            if (trimmed.isBlank()) {
-                Spacer(modifier = Modifier.height(4.dp))
-                return@forEach
-            }
-
-            when {
-                // Bullet lines starting with "* ", "• ", or "- "
-                trimmed.startsWith("* ") || trimmed.startsWith("• ") || trimmed.startsWith("- ") -> {
-                    val rawBulletContent = trimmed.removePrefix("* ").removePrefix("• ").removePrefix("- ").trim()
+                is MarkdownBlock.SpacerBlock -> {
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
+                is MarkdownBlock.BulletBlock -> {
                     Row(modifier = Modifier.fillMaxWidth()) {
                         Text(
                             text = "•",
@@ -442,75 +532,45 @@ fun AiMarkdownText(text: String, textColor: Color, modifier: Modifier = Modifier
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = parseMarkdownAnnotatedString(rawBulletContent, textColor),
+                            text = block.content,
                             fontSize = 14.sp,
                             lineHeight = 22.sp,
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
-
-                // Numbered list item: "1. ", "2. ", etc.
-                Regex("""^\d+\.\s+.*""").matches(trimmed) -> {
-                    val dotIndex = trimmed.indexOf(". ")
-                    val prefix = trimmed.substring(0, dotIndex + 2)
-                    val numContent = trimmed.substring(dotIndex + 2).trim()
+                is MarkdownBlock.NumberedBlock -> {
                     Row(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = prefix,
+                            text = block.prefix,
                             color = SunsetOrange,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = parseMarkdownAnnotatedString(numContent, textColor),
+                            text = block.content,
                             fontSize = 14.sp,
                             lineHeight = 22.sp,
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
-
-                // Markdown Headers: "# ", "## ", "### "
-                trimmed.startsWith("#") -> {
-                    val headerContent = trimmed.replace(Regex("""^#+\s*"""), "")
+                is MarkdownBlock.HeaderBlock -> {
                     Text(
-                        text = parseMarkdownAnnotatedString(headerContent, textColor),
+                        text = block.content,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         lineHeight = 22.sp
                     )
                 }
-
-                // Normal paragraph text (parses inline **bold** and `code` seamlessly)
-                else -> {
+                is MarkdownBlock.ParagraphBlock -> {
                     Text(
-                        text = parseMarkdownAnnotatedString(trimmed, textColor),
+                        text = block.content,
                         fontSize = 14.sp,
                         lineHeight = 22.sp
                     )
                 }
-            }
-        }
-
-        // Flush remaining code block if closing fence was omitted
-        if (inCodeBlock && codeBuffer.isNotEmpty()) {
-            val codeContent = codeBuffer.joinToString("\n")
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF0F1015))
-                    .padding(12.dp)
-            ) {
-                Text(
-                    text = codeContent,
-                    color = Color(0xFFE2E8F0),
-                    fontSize = 13.sp,
-                    fontFamily = FontFamily.Monospace,
-                    lineHeight = 20.sp
-                )
             }
         }
     }
