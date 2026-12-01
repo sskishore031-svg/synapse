@@ -75,8 +75,28 @@ class SubjectCatalogRepository private constructor(context: Context) {
         }
     }
 
+    private fun activeUserId(): Int {
+        return try {
+            val id = com.siamts.synapse.data.local.SessionManager.getInstanceOrNull()?.getUserIdCached() ?: 0
+            if (id > 0) id else 0
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    private fun userAddedSubjectsKey(userId: Int = activeUserId()): String {
+        return if (userId > 0) "${KEY_ADDED_SUBJECTS}_$userId" else "${KEY_ADDED_SUBJECTS}_guest"
+    }
+
     private fun getSavedAddedSubjectIds(): Set<String> {
-        return prefs.getStringSet(KEY_ADDED_SUBJECTS, emptySet()) ?: emptySet()
+        return prefs.getStringSet(userAddedSubjectsKey(), emptySet()) ?: emptySet()
+    }
+
+    fun reloadForUser(userId: Int) {
+        val addedSet = prefs.getStringSet(userAddedSubjectsKey(userId), emptySet()) ?: emptySet()
+        _catalogSubjects.value = _catalogSubjects.value.map { subj ->
+            subj.copy(isAdded = addedSet.contains(subj.id) || addedSet.contains(subj.subjectId.toString()))
+        }
     }
 
     /**
@@ -104,7 +124,7 @@ class SubjectCatalogRepository private constructor(context: Context) {
     fun addSubject(subjectId: String) {
         val currentAdded = getSavedAddedSubjectIds().toMutableSet()
         currentAdded.add(subjectId)
-        prefs.edit().putStringSet(KEY_ADDED_SUBJECTS, currentAdded).apply()
+        prefs.edit().putStringSet(userAddedSubjectsKey(), currentAdded).apply()
 
         _catalogSubjects.value = _catalogSubjects.value.map {
             if (it.id == subjectId || it.subjectId.toString() == subjectId) {
@@ -116,7 +136,7 @@ class SubjectCatalogRepository private constructor(context: Context) {
     fun removeSubject(subjectId: String) {
         val currentAdded = getSavedAddedSubjectIds().toMutableSet()
         currentAdded.remove(subjectId)
-        prefs.edit().putStringSet(KEY_ADDED_SUBJECTS, currentAdded).apply()
+        prefs.edit().putStringSet(userAddedSubjectsKey(), currentAdded).apply()
 
         _catalogSubjects.value = _catalogSubjects.value.map {
             if (it.id == subjectId || it.subjectId.toString() == subjectId) {
