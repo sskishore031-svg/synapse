@@ -14,7 +14,7 @@ data class ProfileUiState(
     val userBio: String = "Learning, exploring and building a better version of myself.",
     val userDegree: String = "B.Tech Computer Science · Year 3",
     val userStreak: String = "Year 3 · Learning every day",
-    val achievementsCount: String = "8 badges",
+    val achievementsCount: String = "0 badges",
     val studyGoalText: String = "25 min / day",
     val languageText: String = "English",
     val interests: List<String> = emptyList(),
