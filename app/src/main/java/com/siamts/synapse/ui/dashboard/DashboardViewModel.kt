@@ -44,6 +44,9 @@ class DashboardViewModel(
     )
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
+    private var progressJob: kotlinx.coroutines.Job? = null
+    private var lastObservedUserId: Int = -1
+
     init {
         observeUserSession()
         observeLessonProgress()
@@ -51,11 +54,12 @@ class DashboardViewModel(
         loadDashboardData()
     }
 
-    private fun observeLessonProgress() {
+    private fun observeLessonProgress(explicitUserId: String? = null) {
         val progressDao = com.siamts.synapse.data.local.SynapseDatabase.getLessonProgressDao()
-        viewModelScope.launch(Dispatchers.IO) {
+        progressJob?.cancel()
+        progressJob = viewModelScope.launch(Dispatchers.IO) {
             val user = sessionManager?.getSessionUser()
-            val userId = (user?.id ?: 1).toString()
+            val userId = explicitUserId ?: (user?.id ?: 1).toString()
             progressDao.observeProgressForUser(userId).collect { progressList ->
                 val completedIds = progressList.filter { it.isCompleted }.map { it.lessonId }.toSet()
                 val quizRecords = try { quizDao.getAllRecords() } catch (_: Throwable) { emptyList() }
@@ -97,14 +101,35 @@ class DashboardViewModel(
         viewModelScope.launch {
             manager.sessionStateFlow.collect { sessionState ->
                 if (sessionState is AuthSessionState.Authenticated) {
-                    val realName = sessionState.user.name.takeIf { it.isNotBlank() } ?: "Kishore"
+                    val realName = sessionState.user.name.takeIf { it.isNotBlank() } ?: "Student"
                     val photoUrl = sessionState.user.photoUrl
+                    val newUid = sessionState.user.id
                     _uiState.update { current ->
                         current.copy(
                             userName = realName,
                             profilePhotoUri = photoUrl
                         )
                     }
+                    if (newUid > 0 && newUid != lastObservedUserId) {
+                        lastObservedUserId = newUid
+                        _uiState.update { current ->
+                            current.copy(overallProgress = 0, topicsDone = 0, quizScore = 0, studyStreakDays = 0, todayPlanItems = emptyList())
+                        }
+                        try {
+                            com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
+                                userId = newUid,
+                                email = sessionState.user.email,
+                                forceRefresh = true
+                            )
+                        } catch (_: Throwable) {}
+                        observeLessonProgress(newUid.toString())
+                        loadLocalStatsAndTasks()
+                        loadDashboardData()
+                    }
+                } else if (sessionState is AuthSessionState.Unauthenticated) {
+                    lastObservedUserId = -1
+                    progressJob?.cancel()
+                    _uiState.value = DashboardUiState(dateText = formatCurrentDate())
                 }
             }
         }
@@ -114,7 +139,7 @@ class DashboardViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             val manager = sessionManager ?: SessionManager.getInstanceOrNull()
             val user = manager?.getSessionUser()
-            val userName = user?.name?.takeIf { it.isNotBlank() } ?: _uiState.value.userName.ifBlank { "Kishore" }
+            val userName = user?.name?.takeIf { it.isNotBlank() } ?: _uiState.value.userName.ifBlank { "Student" }
             val photo = user?.photoUrl ?: _uiState.value.profilePhotoUri
 
             val studySessions = try { QuizLocalDatabase.getStudySessionDao().getAllSessions() } catch (_: Throwable) { emptyList() }
@@ -219,7 +244,9 @@ class DashboardViewModel(
     fun addLearningTask(title: String, category: String = "Lesson", duration: String = "15 min") {
         if (title.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
+            val activeUid = (sessionManager ?: SessionManager.getInstanceOrNull())?.getUserIdCached()?.takeIf { it > 0 } ?: 1
             val entity = LearningTaskEntity(
+                userId = activeUid,
                 title = title.trim(),
                 category = category.trim().ifBlank { "Lesson" },
                 duration = duration.trim().ifBlank { "15 min" },
@@ -228,7 +255,7 @@ class DashboardViewModel(
             learningTaskDao.insertTask(entity)
             loadLocalStatsAndTasks()
 
-            // Dual-Sync: Call POST learning_plan.php
+            // Dual-Sync: Call POST learning_plan.php & push stats to sync_progress.php
             try {
                 val user = sessionManager?.getSessionUser()
                 learningPlanApi.addLearningTask(
@@ -238,6 +265,7 @@ class DashboardViewModel(
                     userId = user?.id,
                     email = user?.email
                 )
+                com.siamts.synapse.data.local.UserProgressSyncManager.pushFullProgress(activeUid, user?.email)
             } catch (e: Exception) {
                 android.util.Log.e("DashboardViewModel", "Remote addLearningTask failed", e)
             }
@@ -250,15 +278,17 @@ class DashboardViewModel(
             learningTaskDao.updateTaskCompletion(taskId, isCompleted)
             loadLocalStatsAndTasks()
 
-            // Dual-Sync: Call POST learning_plan.php?action=toggle
+            // Dual-Sync: Call POST learning_plan.php?action=toggle & push progress
             try {
                 val user = sessionManager?.getSessionUser()
+                val uid = user?.id?.takeIf { it > 0 } ?: (sessionManager?.getUserIdCached()?.takeIf { it > 0 } ?: 1)
                 learningPlanApi.toggleLearningTask(
                     taskId = taskId,
                     isCompleted = if (isCompleted) 1 else 0,
-                    userId = user?.id,
+                    userId = uid,
                     email = user?.email
                 )
+                com.siamts.synapse.data.local.UserProgressSyncManager.pushFullProgress(uid, user?.email)
             } catch (e: Exception) {
                 android.util.Log.e("DashboardViewModel", "Remote toggleLearningTask failed", e)
             }
@@ -281,6 +311,32 @@ class DashboardViewModel(
                 )
             } catch (e: Exception) {
                 android.util.Log.e("DashboardViewModel", "Remote deleteLearningTask failed", e)
+            }
+        }
+    }
+
+    fun syncFromServer(isPullToRefresh: Boolean = false) {
+        viewModelScope.launch {
+            if (isPullToRefresh) {
+                _uiState.update { it.copy(isRefreshing = true) }
+            }
+            val manager = sessionManager ?: SessionManager.getInstanceOrNull()
+            val user = manager?.getSessionUser()
+            val uid = user?.id?.takeIf { it > 0 } ?: manager?.getUserIdCached()?.takeIf { it > 0 } ?: 0
+            if (uid > 0) {
+                try {
+                    com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
+                        userId = uid,
+                        email = user?.email ?: manager?.getUserEmailCached(),
+                        forceRefresh = true
+                    )
+                } catch (_: Throwable) {}
+                observeLessonProgress(uid.toString())
+            }
+            loadLocalStatsAndTasks()
+            loadDashboardData()
+            if (isPullToRefresh) {
+                _uiState.update { it.copy(isRefreshing = false) }
             }
         }
     }
