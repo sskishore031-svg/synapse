@@ -119,7 +119,8 @@ class SubjectSelectionViewModel(
                 try {
                     val ctx = com.siamts.synapse.SynapseApplication.getAppContext()
                     val prefs = ctx.getSharedPreferences("synapse_milestones", android.content.Context.MODE_PRIVATE)
-                    val key = "track_100_${sub.id.ifBlank { normTrack }}"
+                    val uid = sessionManager?.getUserIdCached()?.takeIf { it > 0 } ?: 1
+                    val key = "track_100_${uid}_${sub.id.ifBlank { normTrack }}"
                     if (!prefs.getBoolean(key, false)) {
                         prefs.edit().putBoolean(key, true).apply()
                         com.siamts.synapse.notification.SynapseNotificationHelper.showMilestoneUnlockedNotification(
@@ -138,31 +139,27 @@ class SubjectSelectionViewModel(
         }
     }
 
-    private fun observeLessonProgress() {
+    private var progressJob: kotlinx.coroutines.Job? = null
+    private var catalogJob: kotlinx.coroutines.Job? = null
+    private var lastObservedUserId: Int = -1
+
+    private fun observeLessonProgress(explicitUserId: String? = null) {
         val progressDao = try {
             com.siamts.synapse.data.local.SynapseDatabase.getLessonProgressDao()
         } catch (_: Throwable) {
             null
         } ?: return
-        scope.launch {
+        progressJob?.cancel()
+        progressJob = scope.launch {
             val user = sessionManager?.getSessionUser()
-            val userId = (user?.id ?: 1).toString()
+            val userId = explicitUserId ?: (user?.id ?: 1).toString()
             try {
                 com.siamts.synapse.data.local.SynapseDatabase.backfillQuizProgressFromQuizRecords(userId)
-                if (userId != "1") {
-                    com.siamts.synapse.data.local.SynapseDatabase.backfillQuizProgressFromQuizRecords("1")
-                }
             } catch (_: Throwable) {}
 
             progressDao.observeProgressForUser(userId).collect { progressList ->
-                val combinedList = if (userId != "1") {
-                    (progressList + progressDao.getProgressForUser("1")).distinctBy {
-                        "${com.siamts.synapse.data.local.TrackMapping.normalizeTrackId(it.trackId)}_${it.chapterIndex}"
-                    }
-                } else progressList
-
                 _uiState.update { current ->
-                    val updatedSubjects = applyProgressToSubjects(current.subjects, combinedList)
+                    val updatedSubjects = applyProgressToSubjects(current.subjects, progressList)
                     val (filtered, results) = performSearch(updatedSubjects, current.searchQuery, current.selectedClass)
                     current.copy(
                         subjects = updatedSubjects,
@@ -192,6 +189,7 @@ class SubjectSelectionViewModel(
         scope.launch {
             manager.sessionStateFlow.collect { sessionState ->
                 if (sessionState is AuthSessionState.Authenticated) {
+                    val newUserId = sessionState.user.id
                     val interests = (sessionState.user.selectedInterests ?: sessionState.user.interests).orEmpty()
                     _uiState.update { current ->
                         val updatedSubjects = applyInterests(current.subjects, interests)
@@ -203,38 +201,60 @@ class SubjectSelectionViewModel(
                             searchResults = results
                         )
                     }
+                    if (newUserId > 0 && newUserId != lastObservedUserId) {
+                        lastObservedUserId = newUserId
+                        scope.launch {
+                            try {
+                                com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
+                                    userId = newUserId,
+                                    email = sessionState.user.email,
+                                    forceRefresh = true
+                                )
+                            } catch (_: Throwable) {}
+                        }
+                        observeLessonProgress(newUserId.toString())
+                        if (catalogRepo != null) {
+                            observeCatalog(newUserId.toString())
+                        }
+                    }
+                } else if (sessionState is AuthSessionState.Unauthenticated) {
+                    lastObservedUserId = -1
+                    progressJob?.cancel()
+                    catalogJob?.cancel()
+                    _uiState.update { current ->
+                        val resetSubjects = applyProgressToSubjects(baseSubjects, emptyList())
+                        current.copy(
+                            subjects = resetSubjects,
+                            filteredSubjects = resetSubjects,
+                            searchResults = emptyList()
+                        )
+                    }
                 }
             }
         }
     }
 
-    private fun observeCatalog() {
+    private fun observeCatalog(explicitUserId: String? = null) {
         if (catalogRepo == null) return
         val progressDao = try {
             com.siamts.synapse.data.local.SynapseDatabase.getLessonProgressDao()
         } catch (_: Throwable) {
             null
         }
-        scope.launch {
+        catalogJob?.cancel()
+        catalogJob = scope.launch {
             if (progressDao != null) {
                 val user = sessionManager?.getSessionUser()
-                val userId = (user?.id ?: 1).toString()
+                val userId = explicitUserId ?: (user?.id ?: 1).toString()
                 try {
                     com.siamts.synapse.data.local.SynapseDatabase.backfillQuizProgressFromQuizRecords(userId)
-                    if (userId != "1") {
-                        com.siamts.synapse.data.local.SynapseDatabase.backfillQuizProgressFromQuizRecords("1")
-                    }
                 } catch (_: Throwable) {}
 
                 kotlinx.coroutines.flow.combine(
                     catalogRepo.catalogSubjects,
                     progressDao.observeProgressForUser(userId)
                 ) { catalogList, progressList ->
-                    val combinedList = if (userId != "1") {
-                        (progressList + progressDao.getProgressForUser("1")).distinctBy {
-                            "${com.siamts.synapse.data.local.TrackMapping.normalizeTrackId(it.trackId)}_${it.chapterIndex}"
-                        }
-                    } else progressList
+                    val combinedList = progressList
 
                     val addedSubjects = catalogList.filter { it.isAdded }.map { catSub ->
                         Subject(
@@ -435,11 +455,43 @@ class SubjectSelectionViewModel(
         _uiState.update { it.copy(selectedTab = index) }
     }
 
+    fun syncFromServer(isPullToRefresh: Boolean = false) {
+        scope.launch {
+            if (isPullToRefresh) {
+                _uiState.update { it.copy(isRefreshing = true) }
+            }
+            val manager = sessionManager ?: SessionManager.getInstanceOrNull()
+            val user = manager?.getSessionUser()
+            val uid = user?.id?.takeIf { it > 0 } ?: manager?.getUserIdCached()?.takeIf { it > 0 } ?: 0
+            if (uid > 0) {
+                try {
+                    com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
+                        userId = uid,
+                        email = user?.email ?: manager?.getUserEmailCached(),
+                        forceRefresh = true
+                    )
+                } catch (_: Throwable) {}
+                observeLessonProgress(uid.toString())
+            }
+            if (isPullToRefresh) {
+                _uiState.update { it.copy(isRefreshing = false) }
+            }
+        }
+    }
+
     fun restartSubject(subjectId: String) {
         val normTrack = com.siamts.synapse.data.local.TrackMapping.normalizeTrackId(subjectId)
         scope.launch {
+            val user = sessionManager?.getSessionUser()
+            val activeUid = user?.id?.takeIf { it > 0 } ?: 1
             try {
-                com.siamts.synapse.data.local.SynapseDatabase.getLessonProgressDao().resetTrackProgress(normTrack, "1")
+                com.siamts.synapse.data.local.SynapseDatabase.getLessonProgressDao().resetTrackProgress(normTrack, activeUid.toString())
+                com.siamts.synapse.data.local.SynapseDatabase.syncProgressToRemote(
+                    trackId = normTrack,
+                    lessonId = "",
+                    reset = true,
+                    userId = activeUid
+                )
             } catch (_: Throwable) {}
         }
         _uiState.update { current ->
