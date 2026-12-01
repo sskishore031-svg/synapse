@@ -14,7 +14,7 @@ import kotlinx.coroutines.launch
  */
 object SynapseDatabase {
     const val DATABASE_NAME = "synapse_quiz.db"
-    const val DATABASE_VERSION = 10
+    const val DATABASE_VERSION = 11
 
     @Volatile
     private var isSeedingStarted = false
@@ -207,10 +207,8 @@ object SynapseDatabase {
             } catch (_: Throwable) {}
             try {
                 val user = SessionManager.getInstanceOrNull()?.getSessionUser()
-                val uid = (user?.id ?: 1).toString()
-                backfillQuizProgressFromQuizRecords(uid, context)
-                if (uid != "1") {
-                    backfillQuizProgressFromQuizRecords("1", context)
+                if (user != null && user.id > 0) {
+                    backfillQuizProgressFromQuizRecords(user.id.toString(), context)
                 }
             } catch (_: Throwable) {}
         }
