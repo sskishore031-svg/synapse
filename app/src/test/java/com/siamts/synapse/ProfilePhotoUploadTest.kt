@@ -98,5 +98,29 @@ class ProfilePhotoUploadTest {
             tempFile.delete()
         }
     }
+
+    @Test
+    fun testFormatPhotoUrl_and_resolveImageModel_handlesFileUrisAndHttpsUpgrade() {
+        // Legacy File.toURI().toString() single-slash URI must stay a local file URI, never prefixed with http://
+        val singleSlash = "file:/data/user/0/com.siamts.synapse/files/avatars/avatar_5_123.jpg"
+        assertEquals("file:///data/user/0/com.siamts.synapse/files/avatars/avatar_5_123.jpg", RetrofitClient.formatPhotoUrl(singleSlash))
+        val singleSlashModel = RetrofitClient.resolveImageModel(singleSlash)
+        assertTrue("Expected File model for file:/ URI", singleSlashModel is File)
+        assertEquals("/data/user/0/com.siamts.synapse/files/avatars/avatar_5_123.jpg", (singleSlashModel as File).path.replace('\\', '/'))
+
+        // Triple-slash file URI
+        val tripleSlash = "file:///data/user/0/com.siamts.synapse/files/avatars/avatar_5.jpg"
+        val tripleSlashModel = RetrofitClient.resolveImageModel(tripleSlash)
+        assertTrue("Expected File model for file:/// URI", tripleSlashModel is File)
+        assertEquals("/data/user/0/com.siamts.synapse/files/avatars/avatar_5.jpg", (tripleSlashModel as File).path.replace('\\', '/'))
+
+        // HTTPS upgrade behind ngrok TLS termination
+        RetrofitClient.updateBaseUrl("https://bakery-shallot-repeater.ngrok-free.dev/Synapse_backend/")
+        val httpBehindNgrok = "http://bakery-shallot-repeater.ngrok-free.dev/Synapse_backend/uploads/avatars/user_5.jpg"
+        assertEquals(
+            "https://bakery-shallot-repeater.ngrok-free.dev/Synapse_backend/uploads/avatars/user_5.jpg",
+            RetrofitClient.formatPhotoUrl(httpBehindNgrok)
+        )
+    }
 }
 
