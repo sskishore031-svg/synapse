@@ -48,8 +48,12 @@ class SubjectDetailViewModel(
     private val _uiState = MutableStateFlow(SubjectDetailUiState())
     val uiState: StateFlow<SubjectDetailUiState> = _uiState.asStateFlow()
 
+    private var progressJob: kotlinx.coroutines.Job? = null
+    private var lastObservedUserId: Int = -1
+
     init {
         observeLessonProgress()
+        observeAccountSwitch()
         val initialId = savedStateHandle?.get<String>("subjectId")
             ?: savedStateHandle?.get<String>("subject_id")
         if (!initialId.isNullOrBlank()) {
@@ -57,15 +61,43 @@ class SubjectDetailViewModel(
         }
     }
 
-    private fun observeLessonProgress() {
+    private fun observeAccountSwitch() {
+        val manager = sessionManager ?: SessionManager.getInstanceOrNull() ?: return
+        scope.launch {
+            manager.sessionStateFlow.collect { sessionState ->
+                if (sessionState is com.siamts.synapse.data.local.AuthSessionState.Authenticated) {
+                    val uid = sessionState.user.id
+                    if (uid > 0 && uid != lastObservedUserId) {
+                        lastObservedUserId = uid
+                        scope.launch {
+                            try {
+                                com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
+                                    userId = uid,
+                                    email = sessionState.user.email,
+                                    forceRefresh = true
+                                )
+                            } catch (_: Throwable) {}
+                        }
+                        observeLessonProgress(uid.toString())
+                    }
+                } else if (sessionState is com.siamts.synapse.data.local.AuthSessionState.Unauthenticated) {
+                    lastObservedUserId = -1
+                    progressJob?.cancel()
+                }
+            }
+        }
+    }
+
+    private fun observeLessonProgress(explicitUserId: String? = null) {
         val progressDao = try {
             com.siamts.synapse.data.local.SynapseDatabase.getLessonProgressDao()
         } catch (_: Throwable) {
             null
         } ?: return
-        scope.launch {
+        progressJob?.cancel()
+        progressJob = scope.launch {
             val user = sessionManager?.getSessionUser()
-            val userId = (user?.id ?: 1).toString()
+            val userId = explicitUserId ?: (user?.id ?: 1).toString()
             progressDao.observeProgressForUser(userId).collect { progressList ->
                 val progressByTrackAndIndex = progressList.associateBy {
                     "${com.siamts.synapse.data.local.TrackMapping.normalizeTrackId(it.trackId)}_${it.chapterIndex}"
@@ -98,6 +130,30 @@ class SubjectDetailViewModel(
                         chapters = updatedChapters
                     )
                 }
+            }
+        }
+    }
+
+    fun syncFromServer(isPullToRefresh: Boolean = false) {
+        scope.launch {
+            if (isPullToRefresh) {
+                _uiState.update { it.copy(isRefreshing = true) }
+            }
+            val manager = sessionManager ?: SessionManager.getInstanceOrNull()
+            val user = manager?.getSessionUser()
+            val uid = user?.id?.takeIf { it > 0 } ?: manager?.getUserIdCached()?.takeIf { it > 0 } ?: 0
+            if (uid > 0) {
+                try {
+                    com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
+                        userId = uid,
+                        email = user?.email ?: manager?.getUserEmailCached(),
+                        forceRefresh = true
+                    )
+                } catch (_: Throwable) {}
+                observeLessonProgress(uid.toString())
+            }
+            if (isPullToRefresh) {
+                _uiState.update { it.copy(isRefreshing = false) }
             }
         }
     }
