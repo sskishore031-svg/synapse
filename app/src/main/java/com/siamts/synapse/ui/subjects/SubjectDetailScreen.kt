@@ -24,9 +24,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -38,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.siamts.synapse.ui.components.ObserveResumeSync
 import com.siamts.synapse.ui.theme.AmberGold
 import com.siamts.synapse.ui.theme.BlueAccent
 import com.siamts.synapse.ui.theme.DarkBackgroundBottom
@@ -70,10 +73,13 @@ fun SubjectDetailScreen(
         }
     }
 
+    ObserveResumeSync { viewModel.syncFromServer() }
+
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
     SubjectDetailContent(
         uiState = uiState,
+        onRefresh = { viewModel.syncFromServer(isPullToRefresh = true) },
         onBackClick = onBackClick,
         onChapterClick = onChapterClick,
         onQuizClick = onQuizClick,
@@ -83,6 +89,7 @@ fun SubjectDetailScreen(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SubjectDetailContent(
     uiState: SubjectDetailUiState,
@@ -92,6 +99,7 @@ fun SubjectDetailContent(
     onNotesClick: () -> Unit,
     onRoadmapClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onRefresh: () -> Unit = {},
 ) {
     val isDark = LocalThemeIsDark.current
     val cardBg = if (isDark) SurfacePanelElevated else Color.White
@@ -169,15 +177,21 @@ fun SubjectDetailContent(
             }
 
             // Sheet Container (Transparent in Dark Mode)
-            Box(
+            PullToRefreshBox(
+                isRefreshing = uiState.isRefreshing,
+                onRefresh = onRefresh,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .background(
-                        color = if (isDark) Color.Transparent else Color(0xFFF8FAFC),
-                        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-                    )
             ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            color = if (isDark) Color.Transparent else Color(0xFFF8FAFC),
+                            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+                        )
+                ) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -483,6 +497,7 @@ fun SubjectDetailContent(
 
                     Spacer(modifier = Modifier.height(16.dp))
                 }
+            }
             }
         }
     }
