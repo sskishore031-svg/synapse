@@ -151,6 +151,12 @@ class LocalAIEngine private constructor(context: Context?) {
     private val chunks = mutableListOf<KnowledgeChunk>()
     private val subjectMap = mutableMapOf<String, SubjectKnowledge>()
     private val contextHistory = mutableListOf<ConversationTurn>()
+    @Volatile private var lastAssistantMessage: String = ""
+    @Volatile private var currentStepSubject: String = ""
+    @Volatile private var currentStepNumber: Int = 0
+    @Volatile private var randomTopicRotationIdx: Int = 0
+    @Volatile private var interestingConceptIdx: Int = 0
+    @Volatile private var lastUserQuery: String = ""
     private val gson = Gson()
 
     private val stopWords = setOf(
@@ -184,6 +190,13 @@ class LocalAIEngine private constructor(context: Context?) {
         get() = isWaitingForName
         set(value) { isWaitingForName = value }
 
+    private fun scopedChatPrefKey(): String {
+        val uid = try {
+            com.siamts.synapse.data.local.SessionManager.getInstanceOrNull()?.getUserIdCached() ?: 0
+        } catch (_: Throwable) { 0 }
+        return if (uid > 0) "chat_preferred_name_$uid" else "chat_preferred_name"
+    }
+
     /**
      * Resolves the active name to address the user by (custom nickname if explicitly set in chat, or account username, or empty string).
      */
@@ -191,18 +204,23 @@ class LocalAIEngine private constructor(context: Context?) {
         val current = preferredName.trim().ifBlank { accountUserName.trim() }
         if (current.isNotBlank()) return current
         return try {
+            val smUser = com.siamts.synapse.data.local.SessionManager.getInstanceOrNull()
+            val uid = smUser?.getUserIdCached() ?: 0
             val appCtx = SynapseApplication.getAppContext()
             val prefs = appCtx.getSharedPreferences("synapse_ai_pref", Context.MODE_PRIVATE)
-            val saved = prefs.getString("chat_preferred_name", "")?.trim().orEmpty()
+            val key = if (uid > 0) "chat_preferred_name_$uid" else "chat_preferred_name"
+            val saved = prefs.getString(key, "")?.trim().orEmpty()
             if (saved.isNotBlank()) {
                 preferredName = saved
                 accountUserName = saved
                 saved
-            } else {
+            } else if (smUser == null) {
                 "Kishore"
+            } else {
+                ""
             }
         } catch (_: Throwable) {
-            "Kishore"
+            if (com.siamts.synapse.data.local.SessionManager.getInstanceOrNull() == null) "Kishore" else ""
         }
     }
 
@@ -553,17 +571,25 @@ class LocalAIEngine private constructor(context: Context?) {
     }
 
     /**
-     * Resets conversation context memory (e.g. when starting a new chat session).
+     * Resets conversation context memory (e.g. when starting a new chat session or switching accounts).
      */
-    fun resetContext() {
+    fun resetContext(clearUserIdentity: Boolean = false) {
         synchronized(contextHistory) {
             contextHistory.clear()
         }
+        lastAssistantMessage = ""
+        lastUserQuery = ""
+        currentStepSubject = ""
+        currentStepNumber = 0
         consecutiveUnclearCount = 0
         isWaitingForName = false
         includeFormulas = true
         includeExamples = true
         useEmojis = false
+        if (clearUserIdentity) {
+            preferredName = ""
+            accountUserName = ""
+        }
     }
 
     /**
@@ -591,6 +617,15 @@ class LocalAIEngine private constructor(context: Context?) {
         val normalized = normalizeQuery(query)
         val lowerQuery = normalized.ifBlank { query.lowercase(Locale.ROOT) }
 
+        checkReAnswerPreviousQuestion(normalized)?.let { return it }
+        checkExplainPreviousAnswerIntent(normalized)?.let { return it }
+        checkGibberishInput(query, normalized)?.let { return it }
+        checkMathEvaluationIntent(query)?.let { return it }
+        checkScoreSharingIntent(query, lowerQuery, normalized)?.let { return it }
+        if (!isReaskPrompt(normalized)) {
+            lastUserQuery = query
+        }
+
         // 0. STAGE 0: Profile Name Edit Action ("edit the profile name sri sai to kishore", "change profile name to kishore", "set my name to kishore")
         val profileNameEdit = extractProfileNameEdit(userQuery)
         if (profileNameEdit != null) {
@@ -601,7 +636,7 @@ class LocalAIEngine private constructor(context: Context?) {
                 val appCtx = SynapseApplication.getAppContext()
                 appCtx.getSharedPreferences("synapse_ai_pref", Context.MODE_PRIVATE)
                     .edit()
-                    .putString("chat_preferred_name", profileNameEdit)
+                    .putString(scopedChatPrefKey(), profileNameEdit)
                     .apply()
             } catch (_: Throwable) {}
             consecutiveUnclearCount = 0
@@ -680,6 +715,33 @@ class LocalAIEngine private constructor(context: Context?) {
         if (isAddSubjectInquiry(normalized)) {
             consecutiveUnclearCount = 0
             return buildAddSubjectInquiryResponse()
+        }
+
+        if (isAnySubjectFollowUp(normalized)) {
+            consecutiveUnclearCount = 0
+            return LocalAiResponse(
+                paragraph1 = "Yes! I can help you with C, Python, Java, Kotlin, SQL, DSA, AI, Aptitude, or any custom subject you create in the Learn tab.",
+                paragraph2 = "",
+                matchedSubject = "Subjects",
+                matchedTopic = "Available Subjects",
+                confidenceScore = 100.0,
+                isGreeting = false
+            )
+        }
+
+        val howToResp = checkHowToGuideIntent(lowerQuery, normalized)
+        if (howToResp != null) {
+            consecutiveUnclearCount = 0
+            return howToResp
+        }
+
+        val scratchResp = checkInterestingConceptRequest(normalized)
+            ?: checkProgressiveStepFollowUp(lowerQuery, normalized)
+            ?: checkFromScratchFollowUp(lowerQuery, normalized)
+            ?: checkRandomSubjectRequest(normalized)
+        if (scratchResp != null) {
+            consecutiveUnclearCount = 0
+            return scratchResp
         }
 
         if (isSubjectCatalogQuery(normalized)) {
@@ -776,6 +838,30 @@ class LocalAIEngine private constructor(context: Context?) {
             return fullFormResp
         }
 
+        val cleanForPrintAndBenefit = lowerQuery.replace(Regex("[^a-zA-Z0-9+\\-=><\\s]"), " ").trim()
+
+        // 4A. STAGE 4A: Custom print(...) / output program generator & Subject Benefits Inquiry (BEFORE RAG/DeepTopics!)
+        if (cleanForPrintAndBenefit.contains("print ") || cleanForPrintAndBenefit.startsWith("print") ||
+            cleanForPrintAndBenefit.contains("display ") || cleanForPrintAndBenefit.contains("output ")) {
+            val customPrintResp = handleCustomPrintRequest(query, cleanForPrintAndBenefit)
+            if (customPrintResp != null) {
+                consecutiveUnclearCount = 0
+                return customPrintResp
+            }
+        }
+        val subjectBenefitResp = checkSubjectBenefitsIntent(query, cleanForPrintAndBenefit)
+        if (subjectBenefitResp != null) {
+            consecutiveUnclearCount = 0
+            return subjectBenefitResp
+        }
+
+        // 4B. STAGE 4B: Direct Question Intent (Origin / Trivia, VS Comparisons, Code Snippets, Core Overviews)
+        val directQuestionPreResp = checkDirectQuestionIntent(query, lowerQuery, normalized)
+        if (directQuestionPreResp != null) {
+            consecutiveUnclearCount = 0
+            return directQuestionPreResp
+        }
+
         // 4C. STAGE 4C: Dynamic SQL Query Generator (Exact Table Extraction & SQL Operations)
         val dynamicSqlResp = checkDynamicSqlQueryIntent(query, normalized)
         if (dynamicSqlResp != null) {
@@ -793,7 +879,7 @@ class LocalAIEngine private constructor(context: Context?) {
             return dynamicSqlResp
         }
 
-        // 4B. STAGE 4B: Weighted Intent & Topic Scoring Engine (150+ Deep Technical Topics Across All 8 Subjects)
+        // 4D. STAGE 4D: Weighted Intent & Topic Scoring Engine (150+ Deep Technical Topics Across All 8 Subjects)
         val deepTechnicalResp = DeepTechnicalKnowledgeBase.matchDeepTopic(query, lowerQuery, normalized)
         if (deepTechnicalResp != null) {
             consecutiveUnclearCount = 0
@@ -812,18 +898,11 @@ class LocalAIEngine private constructor(context: Context?) {
             return deepTechnicalResp
         }
 
-        // 4C. STAGE 4C: Subject Overview Intent ("what about biology", "uses of math", etc.)
+        // 4E. STAGE 4E: Subject Overview Intent ("what about biology", "uses of math", etc.)
         val subjectOverviewResp = checkSubjectOverviewIntent(lowerQuery, normalized)
         if (subjectOverviewResp != null) {
             consecutiveUnclearCount = 0
             return subjectOverviewResp
-        }
-
-        // 4C. STAGE 4C: Direct Question Intent (Origin / Trivia, VS Comparisons, Code Snippets, Core Overviews)
-        val directQuestionResp = checkDirectQuestionIntent(query, lowerQuery, normalized)
-        if (directQuestionResp != null) {
-            consecutiveUnclearCount = 0
-            return directQuestionResp
         }
 
         // 4D. STAGE 4D: Dedicated Coding & Python Logic Intent (ChatGPT / Gemini Grade)
@@ -890,9 +969,10 @@ class LocalAIEngine private constructor(context: Context?) {
 
         // Check if query pertains to legitimate placement / curriculum study topics
         val isStudyTopic = isRecognizedStudyTopic(query, lowerQuery, tokens)
+        val skipLooseRag = Regex("\\b(?:from\\s+scratch|start\\s+from\\s+basics?|from\\s+basics?|any\\s+subject|what\\s+can\\s+you)\\b").containsMatchIn(lowerQuery)
 
-        // Match against RAG Chunks (Strictly requires recognized study topic)
-        val scoredChunks = if (isStudyTopic) {
+        // Match against RAG Chunks (Strictly requires recognized study topic & non-follow-up query)
+        val scoredChunks = if (isStudyTopic && !skipLooseRag) {
             synchronized(chunks) {
                 chunks.map { chunk ->
                     val score = computeRelevanceScore(lowerQuery, tokens, chunk)
@@ -906,7 +986,7 @@ class LocalAIEngine private constructor(context: Context?) {
         val tokenCount = tokens.size.coerceAtLeast(1)
         val normalizedScore = (bestScore / (tokenCount * 25.0)).coerceIn(0.0, 1.0)
 
-        if (bestMatch != null && bestScore >= 12.0 && normalizedScore >= 0.25 && isStudyTopic) {
+        if (bestMatch != null && bestScore >= 18.0 && normalizedScore >= 0.45 && isStudyTopic && !skipLooseRag) {
             consecutiveUnclearCount = 0
             val response = buildEducationalResponse(bestMatch.second, bestScore, isElaborated = isElaborationQuery(normalized))
             recordTurn(userQuery, bestMatch.second)
@@ -1211,11 +1291,23 @@ class LocalAIEngine private constructor(context: Context?) {
             "pythn" to "python",
             "phyton" to "python",
             "pthon" to "python",
+            "pytohn" to "python",
+            "jvaa" to "java",
+            "jaav" to "java",
+            "kotln" to "kotlin",
+            "kotin" to "kotlin",
+            "javascrpt" to "javascript",
+            "typscript" to "typescript",
             "codding" to "coding",
             "cooding" to "coding",
             "progamming" to "programming",
             "programing" to "programming",
             "progam" to "program",
+            "languge" to "language",
+            "langauge" to "language",
+            "explian" to "explain",
+            "explnation" to "explanation",
+            "introdution" to "introduction",
             "algoritm" to "algorithm",
             "algorthm" to "algorithm",
             "recusion" to "recursion",
@@ -1232,12 +1324,26 @@ class LocalAIEngine private constructor(context: Context?) {
             "looop" to "loop",
             "conditon" to "conditional",
             "conditonal" to "conditional",
+            "scracth" to "scratch",
+            "scatch" to "scratch",
+            "subjcts" to "subjects",
+            "subjets" to "subjects",
+            "reqd" to "read",
+            "intersting" to "interesting",
+            "conecpt" to "concept",
+            "concpt" to "concept",
             "interv" to "interview",
             "interiew" to "interview",
             "placment" to "placement"
         )
         val tokens = cleaned.split(" ").map { typoMap[it] ?: it }
-        return tokens.joinToString(" ")
+        val joined = tokens.joinToString(" ")
+            .replace(Regex("\\b(start|go)\\s+form\\s+scratch\\b"), "$1 from scratch")
+        return if (!Regex("^what i\\s+(?:am|do|did|have|had|need|want|can|could|should|will|would|like|think|feel)\\b").containsMatchIn(joined)) {
+            joined.replace(Regex("^what i\\s+"), "what is ")
+        } else {
+            joined
+        }
     }
 
     private fun isCapabilitiesQuery(normalized: String): Boolean {
@@ -1398,7 +1504,8 @@ class LocalAIEngine private constructor(context: Context?) {
         if (normalized == "are you offline" || normalized == "are you online" || normalized == "is it offline" || normalized == "are u offline") {
             return true
         }
-        if (normalized.contains("how do you work") || normalized.contains("how does it work") || normalized.contains("how you work") || normalized.contains("how synapse works") || normalized.contains("how synapse work")) {
+        if (normalized.contains("how do you work") || normalized.contains("how does it work") || normalized.contains("how you work") || normalized.contains("how synapse works") || normalized.contains("how synapse work") ||
+            normalized.contains("purpose of this app") || normalized.contains("purpose of the app") || normalized.contains("what is this app") || normalized.contains("about this app")) {
             return true
         }
 
@@ -1407,7 +1514,7 @@ class LocalAIEngine private constructor(context: Context?) {
 
     private fun buildIdentityResponse(): LocalAiResponse {
         return LocalAiResponse(
-            paragraph1 = "I am SYNAPSE AI, your intelligent career & placement learning companion! I help you master 4 high-impact career tracks: Python & Coding Logic, SQL & Database Management, AI & Modern Tech Concepts, and Aptitude & Interview Prep with clear concept explanations, interactive in-chat quizzes, and smart revision notes. Ask me any study doubt, or tell me to test you with a quiz!",
+            paragraph1 = "I am SYNAPSE AI, your AI-powered placement & study companion app! I cover career tracks with structured Learn modules, timed Quizzes, a Mistake Vault, 3D Notes, a Focus Timer, Analytics, and PDF Reports—plus instant help with coding (C, Python, Java, Kotlin), SQL, DSA, AI, Aptitude, and math.",
             paragraph2 = "",
             confidenceScore = 100.0,
             isGreeting = false
@@ -1416,12 +1523,23 @@ class LocalAIEngine private constructor(context: Context?) {
 
     private fun checkSmallTalkIntent(normalized: String): LocalAiResponse? {
         val reply = when {
+            normalized.contains("pesadha") || normalized.contains("pesathe") || normalized.contains("pesadhe") ->
+                "Seri, sorry if I disturbed you! Naan amaithiya iruken—neenga ready aana apram eppo venalum pesalam. 💙"
+            normalized.contains("dont talk to me") || normalized.contains("don t talk to me") || normalized.contains("do not talk to me") ||
+                normalized.contains("leave me alone") || normalized.contains("stop talking") ->
+                "I'm really sorry if I bothered you. I'll give you space and stay quiet—just message me anytime you're ready to talk or study. 💙"
+            normalized == "sorry" || normalized.contains("i am sorry") || normalized.contains("im sorry") || normalized.contains("i m sorry") || normalized.contains("my bad") ->
+                "No need to apologize at all! We're completely good—take your time, and I'm here whenever you want to continue."
+            normalized.contains("i am sad") || normalized.contains("im sad") || normalized.contains("i m sad") || normalized.contains("feeling down") || normalized.contains("upset") ->
+                "I'm really sorry you're feeling down. 💙 It's completely okay to take a breather—be gentle with yourself, and I'm right here whenever you feel ready."
             normalized.contains("you are awesome") || normalized.contains("you are great") || normalized.contains("youre awesome") || normalized.contains("you are cool") ->
                 "Thank you so much! You're awesome for putting in the effort to study. Let's keep it going!"
-            normalized.contains("i am bored") || normalized.contains("im bored") || normalized == "bored" ->
-                "How about a quick 10-question placement quiz or learning a fascinating coding concept? Pick a track and let's test your skills!"
-            normalized.contains("stressed about exams") || normalized.contains("i am stressed") || normalized.contains("im stressed") || normalized.contains("exam stress") || normalized == "stressed" ->
-                "Take a deep breath! You've got this. Let's break your preparation down into bite-sized 10-minute micro-lessons so you feel confident and in control."
+            normalized.contains("i am bored") || normalized.contains("im bored") || normalized.contains("i m bored") || normalized == "bored" ->
+                "Let's shake things up! Want a quick fun coding trick, a 3-question quiz, or an interesting concept to read?"
+            normalized.contains("stressed about exams") || normalized.contains("i am stressed") || normalized.contains("im stressed") || normalized.contains("i m stressed") || normalized.contains("exam stress") || normalized == "stressed" ->
+                "Take a slow, deep breath. 🌿 You don't have to figure everything out at once—one tiny step at a time is more than enough, and I'm right here with you."
+            normalized.contains("i am tired") || normalized.contains("im tired") || normalized.contains("i m tired") || normalized == "tired" || normalized.contains("feeling tired") ->
+                "It's completely okay to feel tired—rest your eyes, grab some water, and take a short break. 💙 Whenever you're ready, we can do just one quick topic or a light 5-minute recap."
             normalized.contains("motivate me") || normalized.contains("give me motivation") || normalized.contains("motivation") ->
                 "Every senior engineer and tech leader was once a beginner who refused to quit. Focus on mastering just one concept right now—progress adds up fast!"
             normalized.contains("who made you") || normalized.contains("who created you") || normalized.contains("who built you") ->
@@ -1477,7 +1595,7 @@ class LocalAIEngine private constructor(context: Context?) {
                 val appCtx = SynapseApplication.getAppContext()
                 appCtx.getSharedPreferences("synapse_ai_pref", Context.MODE_PRIVATE)
                     .edit()
-                    .putString("chat_preferred_name", profileNameEdit)
+                    .putString(scopedChatPrefKey(), profileNameEdit)
                     .apply()
             } catch (_: Throwable) {}
             consecutiveUnclearCount = 0
@@ -1535,7 +1653,13 @@ class LocalAIEngine private constructor(context: Context?) {
         ).find(trimmedRaw) ?: Regex("""^([a-zA-Z]+)\s+is\s+my\s+name$""", RegexOption.IGNORE_CASE).find(trimmedRaw)
         if (callMeMatch != null) {
             val candidate = callMeMatch.groupValues[1].trim()
-            val stopWords = setOf("by", "my", "name", "a", "an", "the", "asking", "studying", "learning", "ready", "ok", "okay", "fine", "what", "who", "say", "me")
+            val stopWords = setOf(
+                "by", "my", "name", "a", "an", "the", "asking", "studying", "learning", "ready",
+                "ok", "okay", "fine", "what", "who", "say", "me", "sad", "stressed", "bored",
+                "tired", "happy", "angry", "upset", "lonely", "anxious", "overwhelmed", "hungry",
+                "sleepy", "sick", "sorry", "feeling", "down", "good", "great", "done", "back",
+                "here", "confused", "stuck", "not"
+            )
             if (!stopWords.contains(candidate.lowercase(Locale.ROOT))) {
                 val name = candidate.split(" ")
                     .joinToString(" ") { word -> word.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() } }
@@ -1546,7 +1670,7 @@ class LocalAIEngine private constructor(context: Context?) {
                         val appCtx = SynapseApplication.getAppContext()
                         appCtx.getSharedPreferences("synapse_ai_pref", Context.MODE_PRIVATE)
                             .edit()
-                            .putString("chat_preferred_name", name)
+                            .putString(scopedChatPrefKey(), name)
                             .apply()
                     } catch (_: Throwable) {}
                     isWaitingForName = false
@@ -1577,7 +1701,7 @@ class LocalAIEngine private constructor(context: Context?) {
                         val appCtx = SynapseApplication.getAppContext()
                         appCtx.getSharedPreferences("synapse_ai_pref", Context.MODE_PRIVATE)
                             .edit()
-                            .putString("chat_preferred_name", name)
+                            .putString(scopedChatPrefKey(), name)
                             .apply()
                     } catch (_: Throwable) {}
                     isWaitingForName = false
@@ -1607,7 +1731,7 @@ class LocalAIEngine private constructor(context: Context?) {
                         val appCtx = SynapseApplication.getAppContext()
                         appCtx.getSharedPreferences("synapse_ai_pref", Context.MODE_PRIVATE)
                             .edit()
-                            .putString("chat_preferred_name", name)
+                            .putString(scopedChatPrefKey(), name)
                             .apply()
                     } catch (_: Throwable) {}
                     isWaitingForName = false
@@ -1688,7 +1812,7 @@ class LocalAIEngine private constructor(context: Context?) {
     }
 
     fun buildUserNameResponse(): LocalAiResponse {
-        val name = getEffectiveUserName().ifBlank { "Kishore" }
+        val name = getEffectiveUserName().ifBlank { "Student" }
         val replyText = "Your name is **$name**! 😊 How can I help you with your placement preparation today, $name?"
         return LocalAiResponse(
             paragraph1 = replyText,
@@ -2674,29 +2798,8 @@ class LocalAIEngine private constructor(context: Context?) {
             return LocalAiResponse(p1, p2, matchedSubject = sub, matchedChapter = ch, matchedTopic = top, confidenceScore = 99.0)
         }
 
-        // 6. What is SQL / SQL Overview
-        val isWhatIsSql = norm in setOf("what is sql", "what is sql language", "what is sql database", "explain sql", "what sql", "tell me about sql", "sql overview")
-        if (isWhatIsSql) {
-            val p1 = "* **What is SQL?**\n**Structured Query Language (SQL)** is the standard declarative programming language used to manage, query, and manipulate data in Relational Database Management Systems (RDBMS).\n\nUnlike procedural languages, SQL is **declarative**: you specify *what* records you require (`SELECT ... FROM ... WHERE ...`), and the database query engine optimizes the underlying physical retrieval execution plan."
-            val p2 = "* **Key Placement Topics in SQL:**\n• **Joins:** `INNER JOIN`, `LEFT JOIN`, `FULL OUTER JOIN`, `CROSS JOIN`\n• **Aggregation & Filtering:** `GROUP BY`, `HAVING`, `WHERE` execution order\n• **Indexing & Performance:** B-Tree indexes, clustered vs non-clustered, query cost\n• **ACID Transactions:** Atomicity, Consistency, Isolation, Durability\n• **Normalization:** 1NF, 2NF, 3NF, BCNF"
-            val sub = "SQL & Database Management"
-            val ch = "SQL Fundamentals"
-            val top = "SQL Architecture & Core Concepts"
-            recordTurn(rawQuery, KnowledgeChunk(chunkId = "direct_${System.currentTimeMillis()}", subject = sub, chapter = ch, topic = top, content = "$p1\n\n$p2"))
-            return LocalAiResponse(p1, p2, matchedSubject = sub, matchedChapter = ch, matchedTopic = top, confidenceScore = 99.0)
-        }
-
-        // 7. What is Python / Python Overview
-        val isWhatIsPython = norm in setOf("what is python", "what is python language", "what is python programming", "explain python", "what python", "tell me about python", "python overview")
-        if (isWhatIsPython) {
-            val p1 = "* **What is Python?**\n**Python** is a high-level, general-purpose, interpreted programming language designed with an emphasis on code readability and developer velocity.\n\nIt natively supports multiple programming paradigms including Object-Oriented, Functional, and Procedural styles. It powers modern industry workflows across Data Science, Machine Learning, Backend Web Services (FastAPI, Django), and Cloud Automation."
-            val p2 = "* **Key Placement Topics in Python:**\n• **Memory Model & Mutability:** Immutable types (`int`, `str`, `tuple`) vs mutable types (`list`, `dict`, `set`)\n• **Concurrency & GIL:** Global Interpreter Lock implications on multithreading vs multiprocessing\n• **Advanced Idioms:** List/Dict comprehensions, generators (`yield`), decorators (`@`)\n• **Data Structures & Complexity:** Hash map lookup O(1), Timsort algorithm O(N log N)"
-            val sub = "Python & Coding Logic"
-            val ch = "Python Fundamentals"
-            val top = "Python Language Overview & Core Concepts"
-            recordTurn(rawQuery, KnowledgeChunk(chunkId = "direct_${System.currentTimeMillis()}", subject = sub, chapter = ch, topic = top, content = "$p1\n\n$p2"))
-            return LocalAiResponse(p1, p2, matchedSubject = sub, matchedChapter = ch, matchedTopic = top, confidenceScore = 99.0)
-        }
+        // 6. Universal "What is <Language / CS Concept>" -> Crisp Definition + Small Example ONLY
+        checkUniversalWhatIsOverview(rawQuery, lowerQuery, norm)?.let { return it }
 
         // 8. What is AI / Artificial Intelligence
         val isWhatIsAi = norm in setOf("what is ai", "what is artificial intelligence", "explain ai", "tell me about ai", "define ai", "what is ai in computer science")
@@ -2987,6 +3090,443 @@ class LocalAIEngine private constructor(context: Context?) {
         }
 
         return null
+    }
+
+    private data class OverviewEntry(
+        val subject: String,
+        val topic: String,
+        val definition: String,
+        val example: String
+    )
+
+    private fun checkUniversalWhatIsOverview(
+        rawQuery: String,
+        lowerQuery: String,
+        norm: String
+    ): LocalAiResponse? {
+        // Exclude creator trivia ("who created java"), comparisons ("java vs kotlin"), custom print, or multi-topic deep questions
+        if (norm.contains("who ") || norm.contains(" vs ") || norm.contains("versus") ||
+            norm.contains("difference between") || norm.contains("print ")
+        ) {
+            return null
+        }
+        if (Regex("\\b(?:mutability|memory model|gil|pointer|pointers|inner join|left join|normalization|1nf|2nf|3nf|bcnf|overloading|overriding|stateflow|sharedflow)\\b")
+                .containsMatchIn(norm)
+        ) {
+            return null
+        }
+
+        val typoFixes = mapOf(
+            "pyhon" to "python", "pyhton" to "python", "pythn" to "python", "phyton" to "python", "pthon" to "python", "pytohn" to "python",
+            "jvaa" to "java", "jaav" to "java", "kotln" to "kotlin", "kotin" to "kotlin",
+            "javascrpt" to "javascript", "typscript" to "typescript",
+            "progamming" to "programming", "programing" to "programming", "progam" to "program",
+            "languge" to "language", "langauge" to "language", "explian" to "explain",
+            "introdution" to "introduction", "recusion" to "recursion", "recurssion" to "recursion", "recusrion" to "recursion"
+        )
+        val techClean = rawQuery.lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9+#/\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .split(" ")
+            .joinToString(" ") { typoFixes[it] ?: it }
+            .let { s ->
+                if (!Regex("^what i\\s+(?:am|do|did|have|had|need|want|can|could|should|will|would|like|think|feel)\\b").containsMatchIn(s)) {
+                    s.replace(Regex("^what i\\s+"), "what is ")
+                } else s
+            }
+
+        if (techClean in setOf("what is anything", "what is something", "anything", "what is it", "tell me anything")) {
+            return LocalAiResponse(
+                paragraph1 = "Name any topic, programming language, or concept—like Python, SQL Joins, Binary Search, or Cloud Computing—and I'll give you a crisp definition and example!",
+                paragraph2 = "",
+                matchedSubject = null,
+                matchedChapter = null,
+                matchedTopic = null,
+                confidenceScore = 100.0,
+                isGreeting = false
+            )
+        }
+
+        val introRegex = Regex(
+            "^(?:please\\s+|can you tell me\\s+|tell me\\s+)?(?:what\\s+(?:is|are)|define|explain|meaning\\s+of|tell\\s+me\\s+about|overview\\s+of|intro(?:duction)?\\s+(?:to|of))\\s+(?:an?\\s+|the\\s+)?(.+?)(?:\\s+(?:language|programming\\s+language|programming|coding|lang|concept|in\\s+short|shortly|briefly|with\\s+(?:an?\\s+)?example|sample|program|code))*\\s*\\??$"
+        )
+        val candidate = introRegex.find(techClean)?.groupValues?.get(1)?.trim()
+            ?: techClean.replace(
+                Regex("\\s+(?:language|programming\\s+language|programming|lang|overview|basics|introduction|intro|basic\\s+program|sample\\s+program)$"),
+                ""
+            ).trim()
+
+        if (candidate.isBlank()) return null
+
+        val aliases = mapOf(
+            "java" to "java",
+            "python" to "python", "py" to "python",
+            "kotlin" to "kotlin", "kt" to "kotlin",
+            "c" to "c",
+            "c++" to "cpp", "cpp" to "cpp", "c plus plus" to "cpp",
+            "c#" to "csharp", "c sharp" to "csharp", "csharp" to "csharp",
+            "javascript" to "javascript", "js" to "javascript",
+            "typescript" to "typescript", "ts" to "typescript",
+            "dart" to "dart", "flutter" to "dart",
+            "go" to "go", "golang" to "go",
+            "rust" to "rust",
+            "swift" to "swift",
+            "php" to "php",
+            "sql" to "sql", "sql database" to "sql",
+            "html" to "html", "html5" to "html",
+            "css" to "css", "css3" to "css",
+            "html/css" to "html_css", "html css" to "html_css", "html and css" to "html_css",
+            "react" to "react", "reactjs" to "react", "react js" to "react",
+            "recursion" to "recursion", "recursive function" to "recursion",
+            "api" to "api", "rest api" to "api", "restful api" to "api", "apis" to "api",
+            "oop" to "oop", "oops" to "oop", "object oriented programming" to "oop",
+            "dsa" to "dsa", "data structures" to "dsa", "data structure" to "dsa", "data structures and algorithms" to "dsa",
+            "git" to "git",
+            "json" to "json",
+            "http" to "http", "https" to "http",
+            "binary search" to "binary_search",
+            "stack" to "stack",
+            "queue" to "queue",
+            "linked list" to "linked_list",
+            "ml" to "machine_learning", "machine learning" to "machine_learning",
+            "data" to "data", "raw data" to "data",
+            "database" to "database", "databases" to "database",
+            "dbms" to "dbms", "rdbms" to "dbms",
+            "types of statements" to "types_of_statements", "statement types" to "types_of_statements", "statements" to "types_of_statements",
+            "algorithm" to "algorithm", "algorithms" to "algorithm",
+            "variable" to "variable", "variables" to "variable",
+            "array" to "array", "arrays" to "array",
+            "string" to "string", "strings" to "string",
+            "function" to "function", "functions" to "function", "method" to "function",
+            "loop" to "loop", "loops" to "loop",
+            "class" to "class", "classes" to "class",
+            "object" to "object", "objects" to "object",
+            "cloud" to "cloud", "cloud computing" to "cloud",
+            "server" to "server", "web server" to "server",
+            "network" to "network", "computer network" to "network", "networking" to "network",
+            "operating system" to "operating_system", "operating systems" to "operating_system", "os" to "operating_system",
+            "compiler" to "compiler",
+            "quiz" to "quiz"
+        )
+
+        val key = aliases[candidate] ?: return null
+        val catalog = mapOf(
+            "java" to OverviewEntry(
+                subject = "Java",
+                topic = "What is Java?",
+                definition = "**Java** is a high-level, object-oriented programming language built on the *\"Write Once, Run Anywhere\"* principle using the Java Virtual Machine (JVM). It uses strict static typing and automatic garbage collection for dependable backend, Android, and enterprise apps.",
+                example = "* **Example:**\n```java\npublic class Main {\n    public static void main(String[] args) {\n        System.out.println(\"Hello, World!\");\n    }\n}\n```"
+            ),
+            "python" to OverviewEntry(
+                subject = "Python",
+                topic = "What is Python?",
+                definition = "**Python** is a high-level, interpreted programming language designed for clean, readable syntax and fast development. It supports object-oriented and functional styles across AI/ML, web APIs, data analysis, and scripting.",
+                example = "* **Example:**\n```python\nname = \"SYNAPSE\"\nprint(\"Hello, World!\")\nprint(f\"Welcome to {name}!\")\n```"
+            ),
+            "kotlin" to OverviewEntry(
+                subject = "Kotlin",
+                topic = "What is Kotlin?",
+                definition = "**Kotlin** is a modern, statically typed programming language created by JetBrains that runs on the JVM and compiles to native code. It prevents null-pointer crashes with built-in null safety and is Google's preferred language for Android.",
+                example = "* **Example:**\n```kotlin\nfun main() {\n    val language = \"Kotlin\"\n    println(\"Hello, \$language!\")\n}\n```"
+            ),
+            "c" to OverviewEntry(
+                subject = "C Programming",
+                topic = "What is C Programming?",
+                definition = "**C** is a fast, general-purpose procedural programming language developed by Dennis Ritchie in 1972 at Bell Labs. It offers direct memory control via pointers, making it the foundation for OS kernels, compilers, and embedded systems.",
+                example = "* **Example:**\n```c\n#include <stdio.h>\n\nint main() {\n    int sum = 5 + 3;\n    printf(\"Hello, C! Sum = %d\\n\", sum);\n    return 0;\n}\n```"
+            ),
+            "cpp" to OverviewEntry(
+                subject = "C++",
+                topic = "What is C++?",
+                definition = "**C++** is a high-performance compiled extension of C created by Bjarne Stroustrup adding classes, templates, and object-oriented programming. It powers competitive programming, game engines, browsers, and latency-critical systems.",
+                example = "* **Example:**\n```cpp\n#include <iostream>\nusing namespace std;\n\nint main() {\n    cout << \"Hello, C++!\" << endl;\n    return 0;\n}\n```"
+            ),
+            "csharp" to OverviewEntry(
+                subject = "C#",
+                topic = "What is C#?",
+                definition = "**C# (C-Sharp)** is a statically typed, object-oriented language built by Microsoft on the .NET platform. It is widely used for web APIs, Windows desktop apps, cloud services, and Unity game development.",
+                example = "* **Example:**\n```csharp\nusing System;\n\nclass Program {\n    static void Main() {\n        Console.WriteLine(\"Hello, C#!\");\n    }\n}\n```"
+            ),
+            "javascript" to OverviewEntry(
+                subject = "JavaScript",
+                topic = "What is JavaScript?",
+                definition = "**JavaScript** is the dynamic scripting language of the web that makes browser pages interactive. With Node.js, it also runs on backend servers to power REST APIs and real-time apps.",
+                example = "* **Example:**\n```javascript\nconst greet = (name) => `Hello, \${name}!`;\nconsole.log(greet(\"JavaScript\"));\n```"
+            ),
+            "typescript" to OverviewEntry(
+                subject = "TypeScript",
+                topic = "What is TypeScript?",
+                definition = "**TypeScript** is a statically typed superset of JavaScript developed by Microsoft that catches type errors before runtime. It compiles into clean JavaScript for frontend and Node.js applications.",
+                example = "* **Example:**\n```typescript\nfunction add(a: number, b: number): number {\n    return a + b;\n}\nconsole.log(add(4, 6));\n```"
+            ),
+            "dart" to OverviewEntry(
+                subject = "Dart",
+                topic = "What is Dart?",
+                definition = "**Dart** is a client-optimized, type-safe programming language created by Google for responsive UI apps. It powers the **Flutter** framework to compile one codebase natively to Android, iOS, web, and desktop.",
+                example = "* **Example:**\n```dart\nvoid main() {\n  final greeting = 'Hello, Dart!';\n  print(greeting);\n}\n```"
+            ),
+            "go" to OverviewEntry(
+                subject = "Go (Golang)",
+                topic = "What is Go?",
+                definition = "**Go (Golang)** is a fast, compiled programming language created at Google known for clean syntax and lightweight goroutines for concurrency. It is widely used for cloud microservices, Docker, Kubernetes, and backend APIs.",
+                example = "* **Example:**\n```go\npackage main\nimport \"fmt\"\n\nfunc main() {\n    fmt.Println(\"Hello, Go!\")\n}\n```"
+            ),
+            "rust" to OverviewEntry(
+                subject = "Rust",
+                topic = "What is Rust?",
+                definition = "**Rust** is a modern systems programming language delivering C-like performance alongside strict compile-time memory safety. Its ownership model eliminates null-pointer bugs and data races without a garbage collector.",
+                example = "* **Example:**\n```rust\nfn main() {\n    let name = \"Rust\";\n    println!(\"Hello, {}!\", name);\n}\n```"
+            ),
+            "swift" to OverviewEntry(
+                subject = "Swift",
+                topic = "What is Swift?",
+                definition = "**Swift** is Apple's fast, type-safe programming language built for iOS, macOS, and watchOS applications. It combines clean, expressive syntax with optional safety and Automatic Reference Counting (ARC).",
+                example = "* **Example:**\n```swift\nlet platform = \"Swift\"\nprint(\"Hello, \\(platform)!\")\n```"
+            ),
+            "php" to OverviewEntry(
+                subject = "PHP",
+                topic = "What is PHP?",
+                definition = "**PHP** is a server-side scripting language tailored for building dynamic websites, REST APIs, and database-driven backends. It integrates directly with MySQL and powers frameworks like Laravel.",
+                example = "* **Example:**\n```php\n<?php\n\$user = \"Student\";\necho \"Hello, \" . \$user . \"!\";\n?>\n```"
+            ),
+            "sql" to OverviewEntry(
+                subject = "SQL",
+                topic = "What is SQL?",
+                definition = "**Structured Query Language (SQL)** is the standard declarative language used to store, query, and manipulate data in relational databases (RDBMS) like MySQL and PostgreSQL. You specify *what* records you want, and the database engine executes the retrieval plan.",
+                example = "* **Example:**\n```sql\nSELECT name, score\nFROM students\nWHERE score >= 80\nORDER BY score DESC;\n```"
+            ),
+            "html" to OverviewEntry(
+                subject = "HTML",
+                topic = "What is HTML?",
+                definition = "**HTML (HyperText Markup Language)** defines the structural skeleton and semantic content of every web page. It uses tags such as `<header>`, `<h1>`, `<p>`, and `<button>` to organize text, links, and media.",
+                example = "* **Example:**\n```html\n<!DOCTYPE html>\n<html>\n  <body>\n    <h1>Hello, Web!</h1>\n    <p>Welcome to HTML.</p>\n  </body>\n</html>\n```"
+            ),
+            "css" to OverviewEntry(
+                subject = "CSS",
+                topic = "What is CSS?",
+                definition = "**CSS (Cascading Style Sheets)** controls the visual styling, colors, spacing, and responsive layout (Flexbox/Grid) of HTML pages. Keeping styles in CSS separates visual design from page structure.",
+                example = "* **Example:**\n```css\n.card {\n  background-color: #13141b;\n  color: #ffffff;\n  padding: 16px;\n  border-radius: 12px;\n}\n```"
+            ),
+            "html_css" to OverviewEntry(
+                subject = "HTML & CSS",
+                topic = "What is HTML/CSS?",
+                definition = "**HTML** defines the content and structure of a web page, while **CSS** controls its colors, typography, and layout. Together they build the visual frontend of every website.",
+                example = "* **Example:**\n```html\n<style>\n  .btn { background: #ff7a00; color: #fff; padding: 8px 16px; border-radius: 8px; }\n</style>\n<button class=\"btn\">Click Me</button>\n```"
+            ),
+            "react" to OverviewEntry(
+                subject = "React",
+                topic = "What is React?",
+                definition = "**React** is a declarative JavaScript library maintained by Meta for building interactive, component-based user interfaces. It tracks component state and updates changed DOM elements efficiently.",
+                example = "* **Example:**\n```jsx\nfunction Welcome({ name }) {\n  return <h1>Hello, {name}!</h1>;\n}\n// Usage: <Welcome name=\"React\" />\n```"
+            ),
+            "recursion" to OverviewEntry(
+                subject = "Algorithms",
+                topic = "What is Recursion?",
+                definition = "**Recursion** is a problem-solving technique where a function calls itself on a smaller subproblem until reaching a **base case**. It cleanly solves tree traversals, backtracking, and divide-and-conquer problems.",
+                example = "* **Example:**\n```python\ndef factorial(n: int) -> int:\n    if n <= 1:\n        return 1  # Base case\n    return n * factorial(n - 1)\n\nprint(factorial(5))  # Output: 120\n```"
+            ),
+            "api" to OverviewEntry(
+                subject = "Software Architecture",
+                topic = "What is an API?",
+                definition = "**An API (Application Programming Interface)** is a structured contract of endpoints and data formats that lets two software apps exchange data reliably. For example, a mobile app sends an HTTP request to a REST API to retrieve JSON user data.",
+                example = "* **Example:**\n```http\nGET /Synapse_backend/auth/get_profile.php?user_id=5 HTTP/1.1\nAccept: application/json\n\n/* Response JSON: */\n{ \"status\": \"success\", \"user\": { \"id\": 5, \"name\": \"Kishore\" } }\n```"
+            ),
+            "oop" to OverviewEntry(
+                subject = "Object-Oriented Programming",
+                topic = "What is OOP?",
+                definition = "**OOP (Object-Oriented Programming)** structures code using **classes** (blueprints) and **objects** (instances) that bundle state and behavior together. Its core pillars are Encapsulation, Inheritance, Polymorphism, and Abstraction.",
+                example = "* **Example:**\n```java\nclass Student {\n    String name;\n    Student(String name) { this.name = name; }\n    void greet() { System.out.println(\"Hi, I'm \" + name); }\n}\n```"
+            ),
+            "dsa" to OverviewEntry(
+                subject = "Data Structures & Algorithms",
+                topic = "What is DSA?",
+                definition = "**DSA (Data Structures & Algorithms)** focuses on storing data efficiently (arrays, hash maps, trees, graphs) and designing fast step-by-step methods (searching, sorting, dynamic programming) to solve problems within time and memory limits.",
+                example = "* **Example:**\n```python\nscores = {\"Alice\": 92, \"Kishore\": 96}\nprint(scores[\"Kishore\"])  # O(1) instant Hash Map lookup\n```"
+            ),
+            "git" to OverviewEntry(
+                subject = "Developer Tools",
+                topic = "What is Git?",
+                definition = "**Git** is a distributed version control system that tracks source code snapshots over time. It allows developers to work on isolated branches, revert mistakes, and collaborate safely.",
+                example = "* **Example:**\n```bash\ngit checkout -b feature/login\ngit add .\ngit commit -m \"Add login validation\"\n```"
+            ),
+            "json" to OverviewEntry(
+                subject = "Data Formats",
+                topic = "What is JSON?",
+                definition = "**JSON (JavaScript Object Notation)** is a lightweight, human-readable text format for key-value pairs and arrays. It is the standard payload format for REST APIs and mobile backends.",
+                example = "* **Example:**\n```json\n{\n  \"id\": 101,\n  \"language\": \"Kotlin\",\n  \"isNullSafe\": true,\n  \"targets\": [\"Android\", \"JVM\"]\n}\n```"
+            ),
+            "http" to OverviewEntry(
+                subject = "Computer Networks",
+                topic = "What is HTTP?",
+                definition = "**HTTP (Hypertext Transfer Protocol)** is the request-response protocol used by clients and web servers to exchange data. Requests use methods like `GET` or `POST`, and servers reply with status codes (`200 OK`, `404`) and data.",
+                example = "* **Example:**\n```http\nPOST /auth/login.php HTTP/1.1\nContent-Type: application/json\n\n{\"email\": \"user@example.com\", \"password\": \"secret\"}\n```"
+            ),
+            "binary_search" to OverviewEntry(
+                subject = "Data Structures & Algorithms",
+                topic = "What is Binary Search?",
+                definition = "**Binary Search** is an O(log N) search algorithm on a **sorted** list that repeatedly compares the middle element with the target and halves the remaining search interval.",
+                example = "* **Example:**\n```python\ndef binary_search(nums, target):\n    l, r = 0, len(nums) - 1\n    while l <= r:\n        mid = (l + r) // 2\n        if nums[mid] == target: return mid\n        if nums[mid] < target: l = mid + 1\n        else: r = mid - 1\n    return -1\n```"
+            ),
+            "stack" to OverviewEntry(
+                subject = "Data Structures & Algorithms",
+                topic = "What is a Stack?",
+                definition = "**A Stack** is a linear data structure following **LIFO (Last In, First Out)** where items are pushed and popped from the top only. It is used in call stacks, undo/redo, and bracket matching.",
+                example = "* **Example:**\n```python\nstack = []\nstack.append(10)\nstack.append(20)\nprint(stack.pop())  # 20 (Last In, First Out)\n```"
+            ),
+            "queue" to OverviewEntry(
+                subject = "Data Structures & Algorithms",
+                topic = "What is a Queue?",
+                definition = "**A Queue** is a linear data structure following **FIFO (First In, First Out)** where items enter at the rear and exit from the front. It powers OS task scheduling and Breadth-First Search (BFS).",
+                example = "* **Example:**\n```python\nfrom collections import deque\nq = deque([\"task1\", \"task2\"])\nq.append(\"task3\")\nprint(q.popleft())  # \"task1\" (First In, First Out)\n```"
+            ),
+            "linked_list" to OverviewEntry(
+                subject = "Data Structures & Algorithms",
+                topic = "What is a Linked List?",
+                definition = "**A Linked List** is a dynamic collection of nodes where each node holds data and a reference pointer to the next node. Unlike arrays, inserting at the head takes O(1) without contiguous resizing.",
+                example = "* **Example:**\n```python\nclass Node:\n    def __init__(self, val, next=None):\n        self.val, self.next = val, next\n\nhead = Node(10, Node(20))\n```"
+            ),
+            "machine_learning" to OverviewEntry(
+                subject = "AI & Machine Learning",
+                topic = "What is Machine Learning?",
+                definition = "**Machine Learning (ML)** is a branch of AI where models learn statistical patterns from historical data to make predictions or decisions without hard-coded rules.",
+                example = "* **Example:**\n```python\n# Learn house size -> price relationship from examples\nsizes = [[1000], [1500], [2000]]\nprices = [50, 75, 100]  # Predicts ~125 for 2500 sq.ft\n```"
+            ),
+            "data" to OverviewEntry(
+                subject = "Data & Computing",
+                topic = "What is Data?",
+                definition = "**Data** refers to raw facts, values, or information (such as numbers, text, images, or records) collected and stored for processing and analysis.",
+                example = "* **Example:**\n```python\nname = \"Kishore\"\nage = 20\nscores = [88, 92, 95]\n```"
+            ),
+            "database" to OverviewEntry(
+                subject = "Databases",
+                topic = "What is a Database?",
+                definition = "A **Database** is an organized electronic collection of structured data managed by software (like MySQL or PostgreSQL) so apps can store, search, update, and retrieve records reliably.",
+                example = "* **Example:**\n```sql\nCREATE TABLE students (id INT PRIMARY KEY, name VARCHAR(50));\nINSERT INTO students VALUES (1, 'Kishore');\nSELECT * FROM students;\n```"
+            ),
+            "dbms" to OverviewEntry(
+                subject = "SQL & Databases",
+                topic = "What is DBMS?",
+                definition = "**DBMS (Database Management System)** is system software (such as MySQL, PostgreSQL, or Oracle) that sits between users/apps and stored data to create, query, update, and secure databases reliably.",
+                example = "* **Example:**\n```sql\nSELECT name, marks FROM students WHERE marks >= 80;\n```"
+            ),
+            "types_of_statements" to OverviewEntry(
+                subject = "Programming & SQL",
+                topic = "Types of Statements",
+                definition = "**1. Programming Statements:** Declaration (`int x;`), Assignment (`x = 10;`), Conditional (`if/else`, `switch`), Looping (`for`, `while`), and Jump (`return`, `break`).\n\n**2. SQL Statements:** `DDL` (`CREATE`, `ALTER`, `DROP`), `DML` (`SELECT`, `INSERT`, `UPDATE`, `DELETE`), `DCL` (`GRANT`, `REVOKE`), and `TCL` (`COMMIT`, `ROLLBACK`).",
+                example = "* **Example:**\n```python\nx = 10            # Assignment statement\nif x > 5:         # Conditional statement\n    print(\"High\")\n```"
+            ),
+            "algorithm" to OverviewEntry(
+                subject = "Algorithms",
+                topic = "What is an Algorithm?",
+                definition = "An **Algorithm** is a finite, step-by-step sequence of unambiguous instructions used to solve a problem or compute a result efficiently.",
+                example = "* **Example:**\n```python\ndef find_max(nums):\n    best = nums[0]\n    for x in nums:\n        if x > best: best = x\n    return best\n```"
+            ),
+            "variable" to OverviewEntry(
+                subject = "Programming Basics",
+                topic = "What is a Variable?",
+                definition = "A **Variable** is a named container in memory that stores a value—such as a number, text string, or boolean—that a program can read and update during execution.",
+                example = "* **Example:**\n```python\nscore = 90\nscore = score + 5  # Updated to 95\nprint(score)\n```"
+            ),
+            "array" to OverviewEntry(
+                subject = "Data Structures",
+                topic = "What is an Array?",
+                definition = "An **Array** is a collection of elements stored in contiguous memory locations and accessed directly in O(1) time using an integer index starting at `0`.",
+                example = "* **Example:**\n```python\nmarks = [75, 88, 92, 96]\nprint(marks[0])   # First element: 75\nprint(marks[-1])  # Last element: 96\n```"
+            ),
+            "string" to OverviewEntry(
+                subject = "Programming Basics",
+                topic = "What is a String?",
+                definition = "A **String** is an ordered sequence of characters (letters, digits, symbols) enclosed in quotes to represent text in a program.",
+                example = "* **Example:**\n```python\ngreeting = \"Hello SYNAPSE\"\nprint(greeting.upper())  # HELLO SYNAPSE\nprint(len(greeting))     # 13\n```"
+            ),
+            "function" to OverviewEntry(
+                subject = "Programming Basics",
+                topic = "What is a Function?",
+                definition = "A **Function** is a reusable, named block of code that takes inputs (parameters), performs a specific task, and optionally returns a value.",
+                example = "* **Example:**\n```python\ndef square(n: int) -> int:\n    return n * n\n\nprint(square(6))  # Output: 36\n```"
+            ),
+            "loop" to OverviewEntry(
+                subject = "Control Flow",
+                topic = "What is a Loop?",
+                definition = "A **Loop** repeats a block of code multiple times automatically while a condition holds true or across items in a collection (`for` and `while` loops).",
+                example = "* **Example:**\n```python\nfor i in range(1, 4):\n    print(\"Step\", i)\n# Prints Step 1, Step 2, Step 3\n```"
+            ),
+            "class" to OverviewEntry(
+                subject = "Object-Oriented Programming",
+                topic = "What is a Class?",
+                definition = "A **Class** is a reusable blueprint in Object-Oriented Programming that defines the properties (attributes) and behaviors (methods) shared by objects created from it.",
+                example = "* **Example:**\n```java\nclass Car {\n    String brand = \"Toyota\";\n    void honk() { System.out.println(\"Beep!\"); }\n}\n```"
+            ),
+            "object" to OverviewEntry(
+                subject = "Object-Oriented Programming",
+                topic = "What is an Object?",
+                definition = "An **Object** is a concrete runtime instance created from a class, holding its own specific attribute values in memory alongside methods to act on them.",
+                example = "* **Example:**\n```java\nCar myCar = new Car();  // Object instance of Car\nmyCar.honk();           // Calls method -> Beep!\n```"
+            ),
+            "cloud" to OverviewEntry(
+                subject = "Cloud Computing",
+                topic = "What is Cloud Computing?",
+                definition = "**Cloud Computing** delivers computing resources—servers, storage, databases, and AI APIs—on demand over the internet on a pay-as-you-go basis instead of owning physical hardware.",
+                example = "* **Example:**\nHosting a web API on AWS EC2 or Google Cloud Run and storing uploaded photos in Amazon S3 instead of managing local hardware."
+            ),
+            "server" to OverviewEntry(
+                subject = "Backend & Networking",
+                topic = "What is a Server?",
+                definition = "A **Server** is a dedicated computer or program that listens for network requests from client apps (browsers, phones) and sends back web pages, files, or JSON API responses.",
+                example = "* **Example:**\nXAMPP's Apache/PHP server receives an HTTP request from an Android app (`login.php`), queries MySQL, and returns JSON."
+            ),
+            "network" to OverviewEntry(
+                subject = "Computer Networks",
+                topic = "What is a Computer Network?",
+                definition = "A **Computer Network** is a group of interconnected devices (phones, laptops, routers, servers) communicating over wired or wireless links using shared protocols like TCP/IP to exchange data.",
+                example = "* **Example:**\nYour mobile phone joins Wi-Fi, resolves a domain name via DNS, and exchanges encrypted HTTPS packets with a backend API."
+            ),
+            "operating_system" to OverviewEntry(
+                subject = "Operating Systems",
+                topic = "What is an Operating System?",
+                definition = "An **Operating System (OS)** is the core system software (like Linux, Windows, macOS, or Android) that manages hardware resources—CPU scheduling, RAM memory, files, and I/O devices—for apps.",
+                example = "* **Example:**\nWhen you study in SYNAPSE while streaming music, the OS schedules CPU threads for both apps safely in isolated memory."
+            ),
+            "compiler" to OverviewEntry(
+                subject = "Programming Systems",
+                topic = "What is a Compiler?",
+                definition = "A **Compiler** is a translator program that reads source code written in a high-level language (like C, C++, or Rust) and converts the entire program into fast machine-executable binary code before execution.",
+                example = "* **Example:**\n```bash\ngcc hello.c -o hello   # Compiles C source into machine executable\n./hello\n```"
+            ),
+            "quiz" to OverviewEntry(
+                subject = "Assessment & Practice",
+                topic = "What is a Quiz?",
+                definition = "A **Quiz** is a short, focused assessment of multiple-choice or practical questions designed to test your understanding and reinforce memory through active recall.",
+                example = "* **Example:**\nIn SYNAPSE, a 10-minute chapter quiz tests key concepts and automatically saves any missed questions to your **Mistake Vault** for quick review."
+            )
+        )
+
+        val entry = catalog[key] ?: return null
+        recordTurn(
+            rawQuery,
+            KnowledgeChunk(
+                chunkId = "overview_${key}_${System.currentTimeMillis()}",
+                subject = entry.subject,
+                chapter = "",
+                topic = entry.topic,
+                content = "${entry.definition}\n\n${entry.example}"
+            )
+        )
+        val nextStepPrompt = if (entry.subject.equals("Quiz", ignoreCase = true)) {
+            ""
+        } else {
+            "\n\nWould you like to start from the basics (variables & data types), see another example, or take a quick ${entry.subject} quiz?"
+        }
+        return LocalAiResponse(
+            paragraph1 = entry.definition,
+            paragraph2 = entry.example + nextStepPrompt,
+            matchedSubject = entry.subject,
+            matchedChapter = null,
+            matchedTopic = entry.topic,
+            confidenceScore = 100.0,
+            isTopicSuggestion = false
+        )
     }
 
     private fun handleCustomPrintRequest(rawQuery: String, clean: String): LocalAiResponse? {
@@ -4135,7 +4675,7 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
     }
 
     private fun buildAddSubjectInquiryResponse(): LocalAiResponse {
-        val name = preferredName.trim().ifBlank { "Kishore" }
+        val name = getEffectiveUserName().ifBlank { "there" }
         return LocalAiResponse(
             paragraph1 = "Yes, $name! Any custom subject or syllabus you create in **Add Subject** is saved directly to your learning space, and I will immediately help explain its topics, generate smart notes, and create practice quizzes for it.",
             paragraph2 = "",
@@ -4314,11 +4854,22 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
     }
 
     private fun isGreetingQuery(normalized: String): Boolean {
+        val questionStarters = setOf("what", "who", "how", "why", "when", "where", "which", "explain", "define")
+        val words = normalized.split(" ").filter { it.isNotBlank() }
+        if (words.isNotEmpty() && words.first() in questionStarters) {
+            return false
+        }
+        val repeatedGreetingRegex = Regex(
+            """^(?:hi+|hey+|he+y+|he+l+o+|yo+|su+p+|vanakkam|namaste|gm|gn|bro+|thala+)(?:\s+(?:there|synapse|ai|friend|buddy|tutor|bro|thala))?$""",
+            RegexOption.IGNORE_CASE
+        )
+        if (repeatedGreetingRegex.matches(normalized)) {
+            return true
+        }
         if (greetingWords.contains(normalized) || greetingPhrases.contains(normalized)) {
             return true
         }
 
-        val words = normalized.split(" ").filter { it.isNotBlank() }
         if (words.size in 1..3) {
             if (words.first() in greetingWords) return true
             if (words.any { it in greetingWords } && words.any { it in setOf("there", "synapse", "ai", "friend", "buddy", "tutor") }) {
@@ -4342,12 +4893,12 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
                 "Good afternoon! Hope you're having a productive day. What subject shall we explore?"
             normalized.contains("good evening") ->
                 "Good evening! Let's do some focused study tonight. What can I help you understand?"
-            normalized.contains("vanakkam") ->
-                "Hello! 👋 How can I help you with your placement prep today?"
             normalized.contains("namaste") ->
                 "Namaste! 🙏 How can I help you with your placement prep today?"
-            else ->
+            normalized == "hi" || normalized == "hello" || normalized == "hey" || normalized == "vanakkam" ->
                 "Hello! 👋 How can I help you with your placement prep today?"
+            else ->
+                "Hey! 👋 I'm doing great and ready to help—what would you like to study, code, or chat about today?"
         }
 
         return LocalAiResponse(
@@ -4799,37 +5350,36 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
         val titleWordsSet = titleRawTokens.toSet()
 
         val kwPhrases = chunk.keywords.map { it.lowercase(Locale.ROOT).trim() }.toSet()
-        val kwStems = kwPhrases.flatMap { tokenize(it) }.map { stem(it) }.toSet()
+        val kwWordSet = kwPhrases.flatMap { tokenize(it) }.map { it.lowercase(Locale.ROOT) }.toSet()
+        val kwStems = kwWordSet.map { stem(it) }.toSet()
 
         val bodyRawTokens = (tokenize(normDef) + tokenize(normContent) + tokenize(normFormula)).map { it.lowercase(Locale.ROOT) }
+        val bodyWordSet = bodyRawTokens.toSet()
         val bodyStems = bodyRawTokens.map { stem(it) }.toSet()
 
-        // 1. Specific Concept & Title Matching + Stemming
+        // 1. Strict word-boundary & stem matching (no substring false positives like "go" -> "google")
         for (token in conceptTokens) {
+            if (token.length < 2) continue
             val tokenStem = stem(token)
             var tokenMatched = false
 
-            // Chapter Title / Topic Name Match: +15 points per matched token
-            val matchedTitle = titleWordsSet.contains(token) || titleStems.contains(tokenStem) ||
-                    normTopic.contains(token) || normChapter.contains(token) ||
-                    normTopic.contains(tokenStem) || normChapter.contains(tokenStem)
+            // Chapter Title / Topic Name Match: +15 points per matched word/stem
+            val matchedTitle = titleWordsSet.contains(token) || titleStems.contains(tokenStem)
             if (matchedTitle) {
                 score += 15.0
                 tokenMatched = true
             }
 
-            // Keywords / Tags Match: +10 points per matched token
+            // Keywords / Tags Match: +10 points per matched keyword/word/stem
             val matchedKeyword = kwPhrases.contains(token) || kwPhrases.contains(tokenStem) ||
-                    kwStems.contains(tokenStem) || kwPhrases.any { it == token || it.split(" ").contains(token) || it.split(" ").contains(tokenStem) }
+                    kwWordSet.contains(token) || kwStems.contains(tokenStem)
             if (matchedKeyword) {
                 score += 10.0
                 tokenMatched = true
             }
 
-            // Definition / Content Body Match: +3 points per matched token
-            val matchedBody = bodyStems.contains(tokenStem) || normDef.contains(token) ||
-                    normContent.contains(token) || normFormula.contains(token) ||
-                    normDef.contains(tokenStem) || normContent.contains(tokenStem)
+            // Definition / Content Body Match: +3 points per matched word/stem
+            val matchedBody = bodyWordSet.contains(token) || bodyStems.contains(tokenStem)
             if (matchedBody) {
                 score += 3.0
                 tokenMatched = true
@@ -4840,9 +5390,11 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
             }
         }
 
-        // Multi-word phrase bonus (e.g. "wave mechanics", "newton's laws", "f = ma", "eigenvalues")
+        // Multi-word phrase bonus (whole word boundary check)
         for (kw in kwPhrases) {
-            if (kw.length >= 4 && cleanQuery.contains(kw) && !genericSubjectWords.contains(kw)) {
+            if (kw.length >= 4 && !genericSubjectWords.contains(kw) &&
+                Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(cleanQuery)
+            ) {
                 score += 15.0
                 matchedConceptTokens++
             }
@@ -4938,11 +5490,6 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
                     if (includeExamples && exampleText.isNotBlank()) {
                         appendLine("#### 💡 Key Example & Practical Takeaway")
                         appendLine(exampleText)
-                        appendLine()
-                    }
-                    if (interviewTipText.isNotBlank()) {
-                        appendLine("#### 🎯 Placement Interview Tip & Takeaway")
-                        append(interviewTipText)
                     }
                 }.trim()
             } else {
@@ -4952,9 +5499,6 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
                     }
                     if (includeExamples && exampleText.isNotBlank()) {
                         appendLine("* **Key Example & Practical Takeaway:** $exampleText")
-                    }
-                    if (interviewTipText.isNotBlank()) {
-                        appendLine("* **Placement Interview Tip & Takeaway:** $interviewTipText")
                     }
                 }.trim()
             }
@@ -4991,11 +5535,6 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
                     if (includeExamples && exampleText.isNotBlank()) {
                         appendLine("#### 💡 Key Example & Practical Takeaway")
                         appendLine(exampleText)
-                        appendLine()
-                    }
-                    if (interviewTipText.isNotBlank()) {
-                        appendLine("#### 🎯 Placement Interview Tip & Takeaway")
-                        append(interviewTipText)
                     }
                 }.trim()
             } else {
@@ -5005,9 +5544,6 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
                     }
                     if (includeExamples && exampleText.isNotBlank()) {
                         appendLine("* **Key Example & Practical Takeaway:** $exampleText")
-                    }
-                    if (interviewTipText.isNotBlank()) {
-                        appendLine("* **Placement Interview Tip & Takeaway:** $interviewTipText")
                     }
                 }.trim()
             }
@@ -5548,49 +6084,49 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
                     "Python & Coding Logic",
                     "Core Language & Logic",
                     "• **Memory & Execution Model:** Evaluated under Python's execution model and CPython runtime semantics.\n• **Syntax Pattern:** Idiomatic Pythonic implementation adhering to PEP 8 standards with modular design.\n• **Performance Trade-Off:** Evaluated on reference-counting memory overhead versus developer agility.",
-                    "Think of $capitalizedTopic like an adaptable power adapter: standard interfaces allow diverse software components to communicate seamlessly without rewiring the underlying machinery."
+                    "Focus on object mutability, time/space complexity, and clean Pythonic idioms."
                 )
             words.any { it in setOf("sql", "query", "database", "table", "dbms", "rdbms", "join", "schema", "acid", "index", "key", "foreign", "primary", "select", "where", "group", "having", "transaction", "rollback", "commit", "normalization") } ->
                 DynamicDomainSpec(
                     "SQL & Database Management",
                     "Relational Database Systems",
                     "• **Relational Algebra Invariant:** Operates over relation sets with mathematical closure and query predictability.\n• **Query Execution Plan:** Leverages B+ Tree indexing to minimize disk I/O cost and page fetches.\n• **ACID Concurrency:** Guarantees transactional consistency across multi-threaded operations.",
-                    "Think of $capitalizedTopic like a library index card system: instead of inspecting every book on every shelf (full table scan), you navigate directly to the target record location."
+                    "Focus on indexing strategy, join selectivity, and ACID transaction boundaries."
                 )
             words.any { it in setOf("ai", "model", "neural", "llm", "rag", "transformer", "learning", "cloud", "docker", "ml", "deep", "loss", "gradient", "weights", "bias", "embedding", "vector", "clustering", "classification", "regression") } ->
                 DynamicDomainSpec(
                     "AI & Modern Tech Concepts",
                     "Modern Artificial Intelligence",
                     "• **Mathematical Foundation:** Loss minimization via gradient-based backpropagation and optimization.\n• **Vector Representation:** High-dimensional semantic embeddings compared using cosine similarity.\n• **Generalization Trade-off:** Managing model complexity to prevent overfitting and ensure real-world robustness.",
-                    "Think of $capitalizedTopic like an experienced musical director: it balances multiple instrumental signals, calibrating weights to generate accurate and harmonious output."
+                    "Focus on bias-variance trade-offs, attention scaling, and retrieval grounding."
                 )
             words.any { it in setOf("aptitude", "speed", "distance", "work", "ratio", "percentage", "probability", "train", "profit", "loss", "discount", "interest", "clock", "calendar", "permutation", "combination") } ->
                 DynamicDomainSpec(
                     "Aptitude & Interview Prep",
                     "Quantitative Problem Solving",
                     "• **Mathematical Invariant:** Governed by algebraic equivalence and proportional balance equations.\n• **Speed Math Shortcut:** Utilize fractional representations and ratio scaling to solve under 45 seconds.\n• **Boundary Validation:** Double-check unit conversions (e.g. km/h to m/s) and zero-edge conditions.",
-                    "Think of $capitalizedTopic like a mechanical balancing scale: any change on one side must be precisely matched by a proportional adjustment on the opposing side."
+                    "Write down known units first, apply ratio shortcuts, and verify bounds quickly."
                 )
             words.any { it in setOf("algorithm", "array", "tree", "graph", "stack", "queue", "search", "sort", "recursion", "dp", "dynamic", "binary", "heap", "hash", "linked", "list", "node", "bfs", "dfs", "dijkstra") } ->
                 DynamicDomainSpec(
                     "Data Structures & Algorithms",
                     "Algorithmic Engineering",
                     "• **Asymptotic Complexity:** Formulate both Big-O Time Complexity and Auxiliary Space Complexity.\n• **Structural Invariant:** Data properties maintained during insertion, deletion, and traversal.\n• **Boundary Edge Cases:** Always verify empty inputs, single elements, duplicates, and boundary limits.",
-                    "Think of $capitalizedTopic like an automated distribution sorting center: packages are partitioned systematically into dedicated lanes for logarithmic retrieval."
+                    "Identify the invariant first, optimize from brute force to O(N log N) or O(N), and verify edge cases."
                 )
             words.any { it in setOf("os", "process", "thread", "memory", "deadlock", "tcp", "udp", "ip", "network", "http", "socket", "kernel", "paging", "mutex", "semaphore", "virtual", "cache", "osi", "dns", "port") } ->
                 DynamicDomainSpec(
                     "Operating Systems & Networks",
                     "Systems Engineering",
                     "• **System Architecture:** Strict separation between kernel-space and user-space privilege levels.\n• **Concurrency Synchronization:** Primitives prevent race conditions, deadlocks, and priority inversion.\n• **Network Packet Flow:** Layered protocols ensure reliable delivery, congestion control, and data integrity.",
-                    "Think of $capitalizedTopic like an airport air traffic control center: it coordinates shared resources across flights, preventing collisions and resource contention."
+                    "Trace execution across user/kernel boundaries or protocol layers step by step."
                 )
             words.any { it in setOf("placement", "resume", "interview", "hr", "star", "behavioral", "communication", "soft skills") } ->
                 DynamicDomainSpec(
                     "Placement & Technical Engineering",
                     "Foundational Computer Science",
                     "• **Architectural Invariant:** High cohesion and loose coupling governing system interactions.\n• **Engineering Execution:** Clean, maintainable design patterns built for scalability and fault tolerance.\n• **Interview Evaluation:** Evaluated on clarity, trade-off analysis, and concrete real-world applications.",
-                    "Think of $capitalizedTopic like a foundational bridge pillar: its solid design supports dynamic traffic loads safely without stressing the surrounding infrastructure."
+                    "Structure answers concisely with a clear definition, concrete example, and trade-offs."
                 )
             else -> null
         } ?: return null
@@ -5598,27 +6134,19 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
         val domainSubject = spec.subject
         val domainChapter = spec.chapter
         val domainDetails = spec.details
-        val domainAnalogy = spec.analogy
-
-        val bPrefix = if (useEmojis) "📘 " else "* "
-        val fPrefix = if (useEmojis) "⚡ " else "* "
-        val ePrefix = if (useEmojis) "💡 " else "* "
+        val domainGuidance = spec.analogy
 
         val p1 = buildString {
-            appendLine("### $capitalizedTopic")
-            appendLine("*$domainSubject · $domainChapter*")
+            appendLine("**$domainSubject** · *$domainChapter*")
             appendLine()
-            appendLine("$capitalizedTopic is a core technical concept in $domainSubject. In modern placement screening and technical interviews, interviewers look for your ability to explain its operational mechanism, computational trade-offs, and boundary edge cases.")
+            appendLine("Here is the core technical breakdown and key engineering invariants for your question:")
             appendLine()
-            appendLine("**Mental Model:** $domainAnalogy")
+            append(domainDetails)
         }.trim()
 
         val p2 = buildString {
-            appendLine("#### ⚡ Core Principles & Engineering Invariants")
-            appendLine(domainDetails)
-            appendLine()
-            appendLine("#### 🎯 Placement & Technical Interview Strategy")
-            append("When asked about $capitalizedTopic, start with a crisp 1-sentence overview, state the governing time/space trade-offs, and walk through a concrete example or boundary condition.")
+            appendLine("#### 🎯 Placement & Interview Tip")
+            append(domainGuidance)
         }.trim()
 
         return LocalAiResponse(
@@ -5638,27 +6166,22 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
     private fun buildAcademicGuidanceResponse(query: String, tokens: List<String> = emptyList()): LocalAiResponse {
         val cleanTopic = query
             .replace(Regex("(?i)^(what is|explain|tell me about|how does|what are|define|how do|why is|why do|can you explain)\\s+"), "")
-            .replace(Regex("[^a-zA-Z0-9\\s]"), " ")
+            .replace(Regex("[^a-zA-Z0-9+#/\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
             .trim()
 
-        if (cleanTopic.length > 2 && tokens.isNotEmpty()) {
+        if (cleanTopic.isNotBlank()) {
             val capitalizedTopic = cleanTopic.split(Regex("\\s+"))
                 .joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
 
-            val p1 = "📘 **Career & Placement Prep: $capitalizedTopic**\n\n" +
-                    "$capitalizedTopic is a high-yield concept in technical campus placements and engineering interview assessments. Mastering its theoretical intuition, memory tradeoffs, and edge cases is essential for technical coding and screening rounds."
-            val p2 = "⚡ **Core Study Framework & Key Principles:**\n\n" +
-                    "• **Theoretical Foundations:** Understand the core definition, time/space complexity, and syntax rules for $capitalizedTopic.\n" +
-                    "• **Code & Syntax Implementation:** Write clean, modular, and optimized code handling edge cases.\n" +
-                    "• **Interview Focus:** Be prepared to explain trade-offs and alternative approaches during technical interviews.\n\n" +
-                    "💡 *Study Suggestion:* Ask me *'Test me on $capitalizedTopic with a 10-question quiz'* or *'Give me a code example for $capitalizedTopic'*!"
+            val p1 = "Let's explore **$capitalizedTopic** together! Tell me whether you'd like a quick overview, a step-by-step beginner guide (say *\"start from scratch\"*), or a practical code example—and you can also say *\"random subject\"* anytime."
 
             return LocalAiResponse(
                 paragraph1 = p1,
-                paragraph2 = p2,
-                matchedSubject = "Career & Placement Tracks",
-                matchedChapter = capitalizedTopic,
-                matchedTopic = capitalizedTopic,
+                paragraph2 = "",
+                matchedSubject = capitalizedTopic,
+                matchedChapter = null,
+                matchedTopic = null,
                 confidenceScore = 75.0,
                 isGreeting = false
             )
@@ -5807,23 +6330,881 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
     }
 
     fun recordLastTopic(topic: String, subject: String = "", content: String = "") {
-        if (topic.isBlank()) return
+        if (content.isNotBlank()) {
+            lastAssistantMessage = content
+        }
+        val detectedSubject = when {
+            subject.isNotBlank() -> subject
+            Regex("\\bc\\s+programming\\b|\\bstdio\\.h\\b|\\bprintf\\b|\\bwhat is c\\b", RegexOption.IGNORE_CASE).containsMatchIn("$topic $content") -> "C Programming"
+            content.contains("python", ignoreCase = true) || topic.contains("python", ignoreCase = true) -> "Python"
+            content.contains("kotlin", ignoreCase = true) || topic.contains("kotlin", ignoreCase = true) -> "Kotlin"
+            (content.contains("java", ignoreCase = true) && !content.contains("javascript", ignoreCase = true)) -> "Java"
+            content.contains("sql", ignoreCase = true) || topic.contains("sql", ignoreCase = true) -> "SQL"
+            else -> ""
+        }
+        val effectiveTopic = topic.ifBlank { detectedSubject }
+        if (effectiveTopic.isBlank()) return
         recordTurn(
-            topic,
+            effectiveTopic,
             KnowledgeChunk(
                 chunkId = "sync_${System.currentTimeMillis()}",
-                subject = subject.ifBlank { "Placement Prep" },
+                subject = detectedSubject.ifBlank { "Placement Prep" },
                 chapter = "Discussion",
-                topic = topic,
-                definition = content.ifBlank { "$topic in $subject." },
-                content = content.ifBlank { "$topic in $subject." }
+                topic = effectiveTopic,
+                definition = content.ifBlank { "$effectiveTopic in $detectedSubject." },
+                content = content.ifBlank { "$effectiveTopic in $detectedSubject." }
             )
         )
     }
 
+    private fun checkExplainPreviousAnswerIntent(normalized: String): LocalAiResponse? {
+        val q = normalized.trim()
+        if (q !in setOf("explain", "explain it", "explain this", "elaborate", "why", "how")) {
+            return null
+        }
+        val prev = lastAssistantMessage.trim()
+        if (prev.isBlank()) return null
+
+        // Check if previous assistant message contained a multiplication/arithmetic equation
+        val mulMatch = Regex("(\\d+(?:\\.\\d+)?)\\s*[×*]\\s*(\\d+(?:\\.\\d+)?)\\s*=\\s*(\\d+(?:\\.\\d+)?)").find(prev)
+        if (mulMatch != null) {
+            val a = mulMatch.groupValues[1]
+            val b = mulMatch.groupValues[2]
+            val res = mulMatch.groupValues[3]
+            val reply = when {
+                b == "10" || b == "100" || b == "1000" -> {
+                    val zeros = b.length - 1
+                    val word = if (zeros == 1) "one place to the left (adding one zero)" else "$zeros places to the left (adding $zeros zeros)"
+                    "Multiplying **$a** by **$b** shifts the digits $word, giving **$res** (`$a × $b = $res`)."
+                }
+                else -> "Multiplication repeats addition: taking **$a** groups of **$b** gives **$res** (`$a × $b = $res`)."
+            }
+            lastAssistantMessage = reply
+            return LocalAiResponse(
+                paragraph1 = reply,
+                paragraph2 = "",
+                matchedSubject = "Mathematics",
+                matchedTopic = "Step-by-Step Explanation",
+                confidenceScore = 100.0,
+                isFollowUp = true
+            )
+        }
+
+        val addSubMatch = Regex("(\\d+(?:\\.\\d+)?)\\s*([+\\-/])\\s*(\\d+(?:\\.\\d+)?)\\s*=\\s*(\\d+(?:\\.\\d+)?)").find(prev)
+        if (addSubMatch != null) {
+            val a = addSubMatch.groupValues[1]
+            val op = addSubMatch.groupValues[2]
+            val b = addSubMatch.groupValues[3]
+            val res = addSubMatch.groupValues[4]
+            val opWord = when (op) {
+                "+" -> "Adding $b to $a"
+                "-" -> "Subtracting $b from $a"
+                "/" -> "Dividing $a into $b equal parts"
+                else -> "Evaluating $a $op $b"
+            }
+            val reply = "$opWord gives **$res** (`$a $op $b = $res`)."
+            lastAssistantMessage = reply
+            return LocalAiResponse(
+                paragraph1 = reply,
+                paragraph2 = "",
+                matchedSubject = "Mathematics",
+                matchedTopic = "Step-by-Step Explanation",
+                confidenceScore = 100.0,
+                isFollowUp = true
+            )
+        }
+
+        // General previous assistant message explanation
+        val summary = prev.replace(Regex("[*#`]"), "").trim().take(280)
+        val reply = "To break down the previous point step-by-step: $summary"
+        return LocalAiResponse(
+            paragraph1 = reply,
+            paragraph2 = "",
+            matchedTopic = "Follow-Up Explanation",
+            confidenceScore = 95.0,
+            isFollowUp = true
+        )
+    }
+
+    private fun checkMathEvaluationIntent(rawQuery: String): LocalAiResponse? {
+        val trimmed = rawQuery.trim()
+        if (trimmed.isBlank()) return null
+
+        // Ignore score sharing like "48/100 in quiz" or programming questions
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower.contains("scored") || lower.contains("score") || lower.contains("in quiz") ||
+            lower.contains("c++") || lower.contains("c#") || lower.contains("http")
+        ) {
+            return null
+        }
+
+        // Handle "<X>% of <Y>" (e.g. "15% of 200", "15% of 200 = 30")
+        val pctEqMatch = Regex("^\\s*([+-]?\\d+(?:\\.\\d+)?)\\s*%\\s*of\\s*([+-]?\\d+(?:\\.\\d+)?)(?:\\s*=\\s*([+-]?\\d+(?:\\.\\d+)?))?\\s*\\??\\s*$", RegexOption.IGNORE_CASE)
+            .find(trimmed)
+        if (pctEqMatch != null) {
+            val pct = pctEqMatch.groupValues[1].toDoubleOrNull() ?: return null
+            val base = pctEqMatch.groupValues[2].toDoubleOrNull() ?: return null
+            val actual = (pct / 100.0) * base
+            val pctStr = formatMathNumber(pct)
+            val baseStr = formatMathNumber(base)
+            val actualStr = formatMathNumber(actual)
+            val proposedStr = pctEqMatch.groupValues[3].trim()
+
+            val reply = if (proposedStr.isNotEmpty()) {
+                val proposed = proposedStr.toDoubleOrNull() ?: return null
+                val isCorrect = kotlin.math.abs(actual - proposed) < 1e-6
+                val verdict = if (isCorrect) {
+                    "Your proposed value **${formatMathNumber(proposed)}** is **correct**!"
+                } else {
+                    "Your proposed value **${formatMathNumber(proposed)}** is **incorrect** (the exact answer is **$actualStr**, not ${formatMathNumber(proposed)})."
+                }
+                "**Step-by-step calculation:**\n`($pctStr / 100) × $baseStr = $actualStr`\n\n$verdict"
+            } else {
+                "**Step-by-step calculation:**\n`($pctStr / 100) × $baseStr = $actualStr`\n\n**Answer:** **$actualStr**"
+            }
+            lastAssistantMessage = reply
+            return LocalAiResponse(
+                paragraph1 = reply,
+                paragraph2 = "",
+                matchedSubject = "Mathematics",
+                matchedTopic = "Arithmetic & Percentages",
+                confidenceScore = 100.0
+            )
+        }
+
+        // Strip trailing question marks and whitespace, normalize 'x'/'×' between digits/parens to '*'
+        val cleaned = trimmed.trimEnd('?', '!', ' ', '\t')
+            .replace("×", "*")
+            .replace("÷", "/")
+            .replace(Regex("(?<=[\\d)])\\s*[xX]\\s*(?=[\\d(])"), " * ")
+            .replace(Regex("^(?:what\\s+is|calculate|evaluate|solve|compute)\\s+", RegexOption.IGNORE_CASE), "")
+            .trim()
+
+        val hasMathOperator = cleaned.any { it in setOf('+', '-', '*', '/', '%', '=') }
+        val hasDigit = cleaned.any { it.isDigit() }
+        if (!hasMathOperator || !hasDigit) return null
+
+        val parts = cleaned.split("=")
+        if (parts.size > 2) return null
+
+        val lhsExpr = parts[0].trim()
+        val lhsVal = evaluateArithmeticExpression(lhsExpr) ?: return null
+        val lhsFormattedExpr = lhsExpr
+            .replace(Regex("\\s*([+\\-*/%])\\s*"), " $1 ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val actualStr = formatMathNumber(lhsVal)
+
+        val reply = if (parts.size == 2) {
+            val rhsVal = evaluateArithmeticExpression(parts[1].trim()) ?: return null
+            val rhsStr = formatMathNumber(rhsVal)
+            val isCorrect = kotlin.math.abs(lhsVal - rhsVal) < 1e-6
+            val verdict = if (isCorrect) {
+                "Your proposed value **$rhsStr** is **correct**!"
+            } else {
+                "Your proposed value **$rhsStr** is **incorrect** (the exact result is **$actualStr**, not $rhsStr)."
+            }
+            "**Step-by-step calculation:**\n`$lhsFormattedExpr = $actualStr`\n\n$verdict"
+        } else {
+            "**Step-by-step calculation:**\n`$lhsFormattedExpr = $actualStr`\n\n**Answer:** **$actualStr**"
+        }
+
+        lastAssistantMessage = reply
+        return LocalAiResponse(
+            paragraph1 = reply,
+            paragraph2 = "",
+            matchedSubject = "Mathematics",
+            matchedTopic = "Arithmetic Calculation",
+            confidenceScore = 100.0
+        )
+    }
+
+    private fun formatMathNumber(value: Double): String {
+        val roundedLong = value.toLong()
+        return if (kotlin.math.abs(value - roundedLong.toDouble()) < 1e-9) {
+            roundedLong.toString()
+        } else {
+            String.format(Locale.US, "%.4f", value).trimEnd('0').trimEnd('.')
+        }
+    }
+
+    private fun evaluateArithmeticExpression(expr: String): Double? {
+        if (expr.isBlank()) return null
+        val allowed = expr.all { it.isDigit() || it in setOf('+', '-', '*', '/', '%', '.', '(', ')', ' ') }
+        if (!allowed) return null
+
+        return try {
+            val parser = object {
+                var pos = 0
+                fun skipSpaces() {
+                    while (pos < expr.length && expr[pos] == ' ') pos++
+                }
+                fun parseExpr(): Double {
+                    var x = parseTerm()
+                    while (true) {
+                        skipSpaces()
+                        if (pos < expr.length && expr[pos] == '+') {
+                            pos++
+                            x += parseTerm()
+                        } else if (pos < expr.length && expr[pos] == '-') {
+                            pos++
+                            x -= parseTerm()
+                        } else {
+                            return x
+                        }
+                    }
+                }
+                fun parseTerm(): Double {
+                    var x = parseFactor()
+                    while (true) {
+                        skipSpaces()
+                        when {
+                            pos < expr.length && expr[pos] == '*' -> { pos++; x *= parseFactor() }
+                            pos < expr.length && expr[pos] == '/' -> {
+                                pos++
+                                val d = parseFactor()
+                                if (d == 0.0) throw ArithmeticException("Division by zero")
+                                x /= d
+                            }
+                            pos < expr.length && expr[pos] == '%' -> {
+                                pos++
+                                val d = parseFactor()
+                                if (d == 0.0) throw ArithmeticException("Modulo by zero")
+                                x %= d
+                            }
+                            else -> return x
+                        }
+                    }
+                }
+                fun parseFactor(): Double {
+                    skipSpaces()
+                    if (pos < expr.length && expr[pos] == '+') { pos++; return parseFactor() }
+                    if (pos < expr.length && expr[pos] == '-') { pos++; return -parseFactor() }
+                    if (pos < expr.length && expr[pos] == '(') {
+                        pos++
+                        val x = parseExpr()
+                        skipSpaces()
+                        if (pos >= expr.length || expr[pos] != ')') throw IllegalArgumentException("Missing ')'")
+                        pos++
+                        return x
+                    }
+                    val start = pos
+                    while (pos < expr.length && (expr[pos].isDigit() || expr[pos] == '.')) pos++
+                    if (start == pos) throw IllegalArgumentException("Unexpected char")
+                    return expr.substring(start, pos).toDouble()
+                }
+            }
+            val result = parser.parseExpr()
+            parser.skipSpaces()
+            if (parser.pos != expr.length || result.isNaN() || result.isInfinite()) null else result
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun checkGibberishInput(rawQuery: String, normalized: String): LocalAiResponse? {
+        val trimmed = rawQuery.trim()
+        if (trimmed.contains("\n") || trimmed.contains("http") || trimmed.contains("(") || trimmed.contains("{")) {
+            return null
+        }
+        val words = normalized.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.isEmpty()) return null
+
+        val knownLongTechWords = setOf(
+            "javascript", "typescript", "programming", "authentication", "authorization",
+            "polymorphism", "encapsulation", "implementation", "multithreading", "synchronization",
+            "backpropagation", "normalization", "datastructures", "microservices", "recommendation",
+            "configuration", "initialization", "understanding", "interviewing", "architecture"
+        )
+        val hasLongKeyboardMash = words.any { w ->
+            w.length >= 14 &&
+                w !in knownLongTechWords &&
+                (Regex("[bcdfghjklmnpqrstvwxyz]{5,}").containsMatchIn(w) ||
+                    Regex("(.)\\1{2,}").containsMatchIn(w) ||
+                    words.size <= 2)
+        }
+        val allTokensNoVowels = words.all { w -> w.length >= 4 && !Regex("[aeiouy]").containsMatchIn(w) }
+
+        if (hasLongKeyboardMash || allTokensNoVowels) {
+            return LocalAiResponse(
+                paragraph1 = "I didn't quite catch that—could you rephrase your question or tell me which topic you want to study?",
+                paragraph2 = "",
+                confidenceScore = 100.0
+            )
+        }
+        return null
+    }
+
+    private fun checkScoreSharingIntent(rawQuery: String, lowerQuery: String, normalized: String): LocalAiResponse? {
+        val rawLower = rawQuery.lowercase(Locale.ROOT)
+        val scoreRatioRegex = Regex("\\b(?:i\\s+)?(?:scored|got|achieved|earned|my\\s+score\\s+is|score\\s+is)\\s+(\\d+(?:\\.\\d+)?)\\s*(?:/|out\\s+of)\\s*(\\d+(?:\\.\\d+)?)")
+        val scorePercentRegex = Regex("\\b(?:i\\s+)?(?:scored|got|achieved|earned|my\\s+score\\s+is|score\\s+is)\\s+(\\d+(?:\\.\\d+)?)\\s*%")
+        val bareScoreRegex = Regex("\\b(\\d+(?:\\.\\d+)?)\\s*/\\s*(\\d+(?:\\.\\d+)?)\\s+in\\s+(?:quiz|test|exam|python|sql|java|c|dsa|aptitude)\\b")
+
+        val ratioMatch = scoreRatioRegex.find(rawLower) ?: bareScoreRegex.find(rawLower)
+        val percentMatch = scorePercentRegex.find(rawLower)
+
+        if (ratioMatch == null && percentMatch == null) return null
+
+        val pct: Int
+        val displayScore: String
+        if (ratioMatch != null) {
+            val num = ratioMatch.groupValues[1].toDoubleOrNull() ?: 0.0
+            val den = ratioMatch.groupValues[2].toDoubleOrNull()?.takeIf { it > 0.0 } ?: 100.0
+            pct = ((num / den) * 100.0).toInt().coerceIn(0, 100)
+            displayScore = "${ratioMatch.groupValues[1]}/${ratioMatch.groupValues[2]}"
+        } else {
+            pct = (percentMatch!!.groupValues[1].toDoubleOrNull() ?: 0.0).toInt().coerceIn(0, 100)
+            displayScore = "$pct%"
+        }
+
+        val reply = when {
+            pct >= 80 -> "Great job scoring **$displayScore** ($pct%)! Keep your momentum going by trying a slightly harder topic or a Mixed Quiz to sharpen speed."
+            pct >= 55 -> "Solid effort on scoring **$displayScore** ($pct%)! Review the few questions you missed in your **Mistake Vault**, do a quick 5-minute recap, and you'll cross 80% next try."
+            else -> "Good effort taking the quiz and scoring **$displayScore** ($pct%)—every attempt builds retention! Open your **Mistake Vault** to review the exact questions you missed, do a focused 5-minute revision of those concepts, and retake the quiz when ready."
+        }
+        lastAssistantMessage = reply
+        return LocalAiResponse(
+            paragraph1 = reply,
+            paragraph2 = "",
+            matchedSubject = "Quiz Feedback",
+            matchedTopic = "Score Coaching",
+            confidenceScore = 100.0
+        )
+    }
+
+    fun recordLastUserQuery(userQuery: String) {
+        val trimmed = userQuery.trim()
+        if (trimmed.isNotBlank() && !isReaskPrompt(normalizeQuery(trimmed))) {
+            lastUserQuery = trimmed
+        }
+    }
+
+    private fun isReaskPrompt(normalized: String): Boolean {
+        val q = normalized.trim()
+        return q in setOf(
+            "i asked you", "i asked u", "answer me", "you didnt answer", "you did not answer",
+            "answer my question", "reply to my question", "answer", "tell me"
+        ) || q.contains("i asked you") || q.contains("you didnt answer") || q.contains("you did not answer")
+    }
+
+    private fun checkReAnswerPreviousQuestion(normalized: String): LocalAiResponse? {
+        if (!isReaskPrompt(normalized)) return null
+        val prev = lastUserQuery.trim()
+        if (prev.isNotBlank() && !isReaskPrompt(normalizeQuery(prev))) {
+            return generateResponse(prev)
+        }
+        return checkInterestingConceptRequest("interesting concept")
+    }
+
+    private fun checkInterestingConceptRequest(normalized: String): LocalAiResponse? {
+        val q = normalized.trim()
+        val isInteresting = q.contains("interesting concept") || q.contains("interesting topic") ||
+            q.contains("concept to read") || q.contains("topic to read") ||
+            q.contains("suggest a topic") || q.contains("suggest topic") || q.contains("suggest a concept") ||
+            q.contains("something interesting") || q.contains("random concept") ||
+            q.contains("anything interesting") || q.contains("teach me something new")
+        if (!isInteresting) return null
+
+        data class InterestingConcept(val subject: String, val topic: String, val body: String, val code: String)
+        val concepts = listOf(
+            InterestingConcept(
+                "DSA", "Binary Search (O(log N))",
+                "**Binary Search — Finding Items in Logarithmic Time**\n\nInstead of scanning a sorted list one by one, Binary Search checks the middle element and discards half of the search space each step. Even across 1 billion sorted items, it takes at most ~30 comparisons!",
+                "```python\ndef binary_search(arr, target):\n    l, r = 0, len(arr) - 1\n    while l <= r:\n        m = (l + r) // 2\n        if arr[m] == target: return m\n        l, r = (m + 1, r) if arr[m] < target else (l, m - 1)\n    return -1\n```"
+            ),
+            InterestingConcept(
+                "DSA", "Hash Tables (O(1) Lookup)",
+                "**Hash Tables — Instant O(1) Lookups**\n\nA hash table converts a key into a direct array index using a hash function, letting you retrieve values in O(1) average time without scanning every item. Python `dict` and Java `HashMap` both rely on this.",
+                "```python\nscores = {\"Alice\": 91, \"Kishore\": 96}\nprint(scores.get(\"Kishore\"))  # Instant O(1) -> 96\n```"
+            ),
+            InterestingConcept(
+                "Algorithms", "Recursion",
+                "**Recursion — Solving Big Problems with Self-Calls**\n\nRecursion breaks a problem into smaller versions of itself until reaching a stopping condition called the base case. Trees, directory search, and divide-and-conquer algorithms rely on it.",
+                "```python\ndef factorial(n):\n    return 1 if n <= 1 else n * factorial(n - 1)\nprint(factorial(5))  # 120\n```"
+            ),
+            InterestingConcept(
+                "SQL & Databases", "ACID Transactions in SQL",
+                "**ACID Transactions — Safe All-or-Nothing Updates**\n\nACID guarantees that multi-step database operations either commit completely or roll back cleanly (**Atomicity**, **Consistency**, **Isolation**, **Durability**), protecting money transfers from crashes.",
+                "```sql\nSTART TRANSACTION;\nUPDATE accounts SET balance = balance - 500 WHERE id = 1;\nUPDATE accounts SET balance = balance + 500 WHERE id = 2;\nCOMMIT;\n```"
+            ),
+            InterestingConcept(
+                "Computer Networks", "How HTTPS/TLS Encryption Works",
+                "**How HTTPS/TLS Keeps Your Data Private**\n\nWhen you open an `https://` URL, client and server verify a digital certificate, use asymmetric cryptography to agree on a shared session key, and encrypt traffic rapidly with symmetric AES.",
+                "```http\nGET /auth/login.php HTTP/1.1  # Encrypted inside TLS tunnel\n```"
+            ),
+            InterestingConcept(
+                "Algorithms", "Big-O Time Complexity",
+                "**Big-O Time Complexity — Measuring Scaling Speed**\n\nBig-O shows how runtime scales as input size N grows: O(1) stays flat, O(log N) halves work each step, O(N) scans once, and O(N^2) nests loops.",
+                "```python\n# O(N) linear pass instead of O(N^2) pairwise checks\nprint(max([12, 45, 7, 89, 23]))  # 89\n```"
+            ),
+            InterestingConcept(
+                "AI & ML", "Neural Networks",
+                "**Neural Networks — Learning Patterns with Weights**\n\nNeural networks stack layers of weighted connections and activation functions that tune themselves via backpropagation until predictions match real-world targets.",
+                "```python\n# Single ReLU neuron computation\noutput = max(0, 0.8 * 2.0 + 0.5 * 1.0 - 0.3)\n```"
+            ),
+            InterestingConcept(
+                "Software Architecture", "REST APIs",
+                "**REST APIs — Stateless Client-Server Messaging**\n\nA REST API lets apps exchange JSON over HTTP verbs (`GET`, `POST`, `PUT`, `DELETE`) cleanly without keeping session state tied to a single server.",
+                "```http\nPOST /Synapse_backend/auth/ai_tutor.php?action=chat\n{\"question\": \"What is REST?\"}\n```"
+            )
+        )
+        val picked = concepts[interestingConceptIdx % concepts.size]
+        interestingConceptIdx++
+        lastAssistantMessage = "${picked.body}\n\n${picked.code}"
+        recordTurn(
+            picked.topic,
+            KnowledgeChunk(
+                chunkId = "concept_${interestingConceptIdx}_${System.currentTimeMillis()}",
+                subject = picked.subject,
+                chapter = "Interesting Concept",
+                topic = picked.topic,
+                definition = picked.body,
+                content = "${picked.body}\n\n${picked.code}"
+            )
+        )
+        return LocalAiResponse(
+            paragraph1 = picked.body,
+            paragraph2 = picked.code,
+            matchedSubject = picked.subject,
+            matchedChapter = "Concept Spotlight",
+            matchedTopic = picked.topic,
+            confidenceScore = 100.0
+        )
+    }
+
+    private fun checkHowToGuideIntent(lowerQuery: String, normalized: String): LocalAiResponse? {
+        val clean = normalized.trim()
+        return when {
+            Regex("\\bhow\\s+to\\s+(?:develop|build|make|create|design)\\s+(?:an?\\s+)?(?:mobile\\s+|android\\s+)?apps?\\b")
+                .containsMatchIn(clean) -> {
+                val p1 = "**How to Develop an App — 5-Step Roadmap:**\n\n" +
+                    "1. **Define Idea & Screens:** Sketch your main user flow and UI screens (Login, Home, Detail).\n" .plus(
+                    "2. **Choose Tech Stack:** Pick **Kotlin + Jetpack Compose** (native Android), Swift (iOS), or Flutter / React Native.\n"
+                    ).plus(
+                    "3. **Build UI & State:** Implement reactive UI components backed by `ViewModel` and `StateFlow`.\n"
+                    ).plus(
+                    "4. **Connect Storage & APIs:** Store local data in **Room DB** and sync with a backend REST API via **Retrofit**.\n"
+                    ).plus(
+                    "5. **Test & Release:** Write unit tests, debug on device, and build your signed `.apk` / `.aab`."
+                    )
+                val p2 = "* **Starter Jetpack Compose Snippet (`MainActivity.kt`):**\n```kotlin\n@Composable\nfun HelloAppScreen() {\n    var clicks by remember { mutableStateOf(0) }\n    Button(onClick = { clicks++ }) {\n        Text(\"Clicked \$clicks times\")\n    }\n}\n```"
+                lastAssistantMessage = "$p1\n\n$p2"
+                LocalAiResponse(
+                    paragraph1 = p1,
+                    paragraph2 = p2,
+                    matchedSubject = "App Development",
+                    matchedChapter = "Practical Guide",
+                    matchedTopic = "How to Develop an App",
+                    confidenceScore = 100.0
+                )
+            }
+            Regex("\\bhow\\s+to\\s+(?:develop|build|make|create|design)\\s+(?:a\\s+)?(?:website|web\\s*app|webpage)\\b")
+                .containsMatchIn(clean) -> {
+                val p1 = "**How to Build a Website — 5-Step Roadmap:**\n\n" +
+                    "1. **Plan Structure & Layout:** List your core pages and navigation.\n" +
+                    "2. **Structure with HTML:** Use semantic tags (`<header>`, `<main>`, `<section>`).\n" +
+                    "3. **Style with CSS:** Apply Flexbox/Grid and responsive mobile breakpoints.\n" +
+                    "4. **Add Interactivity:** Use JavaScript or React to handle events and API calls.\n" +
+                    "5. **Deploy Online:** Publish via GitHub Pages, Vercel, or Netlify."
+                val p2 = "* **Starter Web Snippet (`index.html`):**\n```html\n<!DOCTYPE html>\n<html>\n  <body>\n    <h1>My First Website</h1>\n    <button onclick=\"alert('Hello!')\">Click Me</button>\n  </body>\n</html>\n```"
+                lastAssistantMessage = "$p1\n\n$p2"
+                LocalAiResponse(
+                    paragraph1 = p1,
+                    paragraph2 = p2,
+                    matchedSubject = "Web Development",
+                    matchedChapter = "Practical Guide",
+                    matchedTopic = "How to Build a Website",
+                    confidenceScore = 100.0
+                )
+            }
+            Regex("\\bhow\\s+to\\s+(?:learn|start|master)\\s+(?:coding|programming|code)\\b")
+                .containsMatchIn(clean) -> {
+                val p1 = "**How to Learn Coding — 5-Step Roadmap:**\n\n" +
+                    "1. **Pick One Starter Language:** Begin with **Python** (clean syntax) or **C** (strong fundamentals).\n" +
+                    "2. **Master Basics:** Variables, data types, `if/else` conditions, and loops.\n" +
+                    "3. **Functions & Logic:** Break problems into functions and solve 2–3 small exercises daily.\n" +
+                    "4. **Learn DSA:** Arrays, Hash Maps, Recursion, Trees, and Big-O complexity.\n" +
+                    "5. **Build Real Projects:** Create a calculator, notes app, or REST API client."
+                val p2 = "* **First Python Practice Snippet:**\n```python\ndef is_even(n: int) -> bool:\n    return n % 2 == 0\n\nprint(is_even(10))  # True\n```"
+                lastAssistantMessage = "$p1\n\n$p2"
+                LocalAiResponse(
+                    paragraph1 = p1,
+                    paragraph2 = p2,
+                    matchedSubject = "Programming Roadmap",
+                    matchedChapter = "Practical Guide",
+                    matchedTopic = "How to Learn Coding",
+                    confidenceScore = 100.0
+                )
+            }
+            Regex("\\bhow\\s+to\\s+(?:prepare|crack|study)\\s+(?:for\\s+)?(?:placements?|interviews?|campus)\\b")
+                .containsMatchIn(clean) -> {
+                val p1 = "**How to Prepare for Placements — 5-Step Roadmap:**\n\n" +
+                    "1. **DSA Daily:** Master Arrays, Strings, Hash Maps, Two Pointers, Stacks/Queues, and Binary Search.\n" +
+                    "2. **One Core Language & OOPs:** Be fluent in Python, Java, or C++.\n" +
+                    "3. **CS Fundamentals:** Revise SQL Joins/Normalization, OS Processes/Deadlocks, and TCP/HTTP.\n" +
+                    "4. **Strong Projects:** Be ready to walk through 2 real projects you built.\n" +
+                    "5. **Aptitude & Mocks:** Practice timed quantitative shortcuts and behavioral STAR answers."
+                val p2 = "* **High-Yield SQL Interview Check:**\n```sql\nSELECT MAX(salary) FROM employees\nWHERE salary < (SELECT MAX(salary) FROM employees);\n```"
+                lastAssistantMessage = "$p1\n\n$p2"
+                LocalAiResponse(
+                    paragraph1 = p1,
+                    paragraph2 = p2,
+                    matchedSubject = "Placement Prep",
+                    matchedChapter = "Practical Guide",
+                    matchedTopic = "Placement Preparation Roadmap",
+                    confidenceScore = 100.0
+                )
+            }
+            else -> null
+        }
+    }
+
+    private fun detectSubjectFromBlob(blob: String): String {
+        return when {
+            Regex("\\bc\\s+programming\\b|\\bstdio\\.h\\b|\\bprintf\\b|\\bwhat is c\\b|\\bc language\\b|\\bstart c\\b").containsMatchIn(blob) -> "C Programming"
+            blob.contains("c++") || blob.contains("cout") -> "C++"
+            blob.contains("python") -> "Python"
+            blob.contains("kotlin") -> "Kotlin"
+            blob.contains("java") && !blob.contains("javascript") -> "Java"
+            blob.contains("sql") || blob.contains("database") -> "SQL"
+            blob.contains("dsa") || blob.contains("data structure") || blob.contains("algorithm") -> "DSA"
+            blob.contains("aptitude") || blob.contains("quant") || blob.contains("percentage") -> "Aptitude"
+            else -> ""
+        }
+    }
+
+    private fun checkProgressiveStepFollowUp(lowerQuery: String, normalized: String): LocalAiResponse? {
+        val clean = normalized.trim()
+        val explicitStartSubject = when {
+            Regex("^start\\s+(?:learning\\s+)?c(?:\\s+programming|\\s+language)?$").matches(clean) -> "C Programming"
+            Regex("^start\\s+(?:learning\\s+)?python(?:\\s+programming)?$").matches(clean) -> "Python"
+            Regex("^start\\s+(?:learning\\s+)?java(?:\\s+programming)?$").matches(clean) -> "Java"
+            Regex("^start\\s+(?:learning\\s+)?kotlin(?:\\s+programming)?$").matches(clean) -> "Kotlin"
+            Regex("^start\\s+(?:learning\\s+)?sql$").matches(clean) -> "SQL"
+            Regex("^start\\s+(?:learning\\s+)?dsa$").matches(clean) -> "DSA"
+            Regex("^start\\s+(?:learning\\s+)?aptitude$").matches(clean) -> "Aptitude"
+            else -> ""
+        }
+
+        val stepMatch = Regex("\\bstep\\s*([1-4]|one|two|three|four)\\b").find(clean)
+        val isNextStep = clean == "next" || clean == "next step" || clean == "continue" || clean == "go on"
+        val isScratch = Regex("\\b(?:go\\s+from\\s+scratch|from\\s+scratch|start\\s+from\\s+(?:the\\s+)?basics?|from\\s+basics?|start\\s+from\\s+beginning|teach\\s+from\\s+zero)\\b")
+            .containsMatchIn(clean)
+
+        if (explicitStartSubject.isBlank() && stepMatch == null && !isNextStep && !isScratch) {
+            return null
+        }
+
+        val requestedStep = when {
+            explicitStartSubject.isNotBlank() || isScratch -> 1
+            stepMatch != null -> when (stepMatch.groupValues[1]) {
+                "1", "one" -> 1
+                "2", "two" -> 2
+                "3", "three" -> 3
+                "4", "four" -> 4
+                else -> 1
+            }
+            isNextStep -> (currentStepNumber.coerceAtLeast(1) + 1).coerceAtMost(4)
+            else -> 1
+        }
+
+        val lastTurnText = synchronized(contextHistory) {
+            contextHistory.takeLast(3).joinToString(" ") { "${it.userQuery} ${it.matchedSubject} ${it.matchedTopic}" }
+        }
+        val inferredSubject = explicitStartSubject.ifBlank {
+            currentStepSubject.ifBlank {
+                detectSubjectFromBlob("$lastTurnText $lastAssistantMessage ${lowerQuery}".lowercase(Locale.ROOT))
+            }
+        }
+        if (inferredSubject.isBlank()) return null
+
+        return buildProgressiveLessonResponse(inferredSubject, requestedStep)
+    }
+
+    private fun checkRandomSubjectRequest(normalized: String): LocalAiResponse? {
+        val clean = normalized.trim()
+        val isRandom = clean.contains("random subject") || clean.contains("random subjects") ||
+            clean.contains("random topic") || clean.contains("any random") ||
+            clean.contains("surprise me") || clean == "pick a subject"
+        if (!isRandom) return null
+
+        val subjects = listOf("C Programming", "Python", "Java", "Kotlin", "SQL", "DSA", "Aptitude")
+        val chosen = subjects[randomTopicRotationIdx % subjects.size]
+        randomTopicRotationIdx++
+        return buildProgressiveLessonResponse(chosen, 1)
+    }
+
+    private fun buildProgressiveLessonResponse(subject: String, step: Int): LocalAiResponse {
+        val clampedStep = step.coerceIn(1, 4)
+        currentStepSubject = subject
+        currentStepNumber = clampedStep
+
+        data class StepLesson(val topic: String, val body: String, val code: String)
+        val lesson: StepLesson = when (subject) {
+            "C Programming" -> when (clampedStep) {
+                1 -> StepLesson(
+                    "C Basics: Structure, Variables & printf",
+                    "**Step 1 of C Programming: Structure, Variables & Data Types**\n\nEvery C program begins execution inside `main()`. You declare strongly typed variables (`int`, `float`, `char`) and use `printf()` from `<stdio.h>` to display output.",
+                    "* **Beginner Runnable Example:**\n```c\n#include <stdio.h>\n\nint main() {\n    int age = 20;\n    float score = 92.5;\n    printf(\"Age: %d, Score: %.1f\\n\", age, score);\n    return 0;\n}\n```\n\nSay **\"step 2\"** whenever you're ready for Input (`scanf`) & Conditionals!"
+                )
+                2 -> StepLesson(
+                    "C Step 2: Conditionals (if / else) & User Input",
+                    "**Step 2 of C Programming: Conditionals & `scanf()` Input**\n\nUse `scanf()` to read user input into a variable's memory address (`&var`), and use `if / else if / else` branches to make decisions.",
+                    "* **Runnable Example:**\n```c\n#include <stdio.h>\n\nint main() {\n    int marks = 85;\n    if (marks >= 90) printf(\"Grade A\\n\");\n    else if (marks >= 75) printf(\"Grade B\\n\");\n    else printf(\"Keep practicing!\\n\");\n    return 0;\n}\n```\n\nSay **\"step 3\"** next to learn Loops (`for` / `while`) & Functions!"
+                )
+                3 -> StepLesson(
+                    "C Step 3: Loops & Functions",
+                    "**Step 3 of C Programming: Loops (`for` / `while`) & Functions**\n\nLoops repeat blocks of code cleanly, while functions break logic into reusable, parameterized building blocks.",
+                    "* **Runnable Example:**\n```c\n#include <stdio.h>\n\nint square(int n) { return n * n; }\n\nint main() {\n    for (int i = 1; i <= 4; i++) {\n        printf(\"%d^2 = %d\\n\", i, square(i));\n    }\n    return 0;\n}\n```\n\nSay **\"step 4\"** next for Arrays & Pointers!"
+                )
+                else -> StepLesson(
+                    "C Step 4: Arrays & Pointers Basics",
+                    "**Step 4 of C Programming: Arrays & Pointers**\n\nArrays store fixed-size lists of elements in contiguous memory, while a pointer (`int *p = &x`) holds the memory address of a variable directly.",
+                    "* **Runnable Example:**\n```c\n#include <stdio.h>\n\nint main() {\n    int nums[3] = {10, 20, 30};\n    int *ptr = nums;  // Points to first element\n    printf(\"First = %d, Address = %p\\n\", *ptr, (void*)ptr);\n    return 0;\n}\n```"
+                )
+            }
+            "Python" -> when (clampedStep) {
+                1 -> StepLesson(
+                    "Python Step 1: Variables & Output",
+                    "**Step 1 of Python: Variables, Types & Output**\n\nPython infers types dynamically (`int`, `float`, `str`, `bool`) with clean, readable syntax and prints values using `print()`.",
+                    "* **Runnable Example:**\n```python\nname = \"Student\"\nstep = 1\nprint(f\"Hello {name}, starting Python Step {step}!\")\n```\n\nSay **\"step 2\"** for Conditionals & Lists!"
+                )
+                2 -> StepLesson(
+                    "Python Step 2: Conditionals & Lists",
+                    "**Step 2 of Python: Conditionals & Dynamic Lists**\n\nUse indentation with `if / elif / else` for control flow, and square-bracket lists `[]` to store ordered, mutable items.",
+                    "* **Runnable Example:**\n```python\nscores = [82, 91, 76]\nfor s in scores:\n    grade = \"Pass\" if s >= 80 else \"Review\"\n    print(s, \"->\", grade)\n```\n\nSay **\"step 3\"** for Functions & Dictionaries!"
+                )
+                3 -> StepLesson(
+                    "Python Step 3: Functions & Dictionaries",
+                    "**Step 3 of Python: Functions & Hash Maps (`dict`)**\n\nDefine reusable functions with `def` and store O(1) key-value pairs inside dictionaries `{}`.",
+                    "* **Runnable Example:**\n```python\ndef get_mark(records, name):\n    return records.get(name, 0)\n\nmarks = {\"Kishore\": 95, \"Sri\": 88}\nprint(get_mark(marks, \"Kishore\"))  # 95\n```\n\nSay **\"step 4\"** for List Comprehensions & OOP!"
+                )
+                else -> StepLesson(
+                    "Python Step 4: Comprehensions & Classes",
+                    "**Step 4 of Python: List Comprehensions & Classes**\n\nList comprehensions transform sequences in one clean line, and `class` bundles state + behavior cleanly.",
+                    "* **Runnable Example:**\n```python\nsquares = [x * x for x in range(1, 6)]\nprint(squares)  # [1, 4, 9, 16, 25]\n```"
+                )
+            }
+            "Java" -> when (clampedStep) {
+                1 -> StepLesson(
+                    "Java Step 1: Class, main() & Variables",
+                    "**Step 1 of Java: Classes, `main()` & Variables**\n\nEvery Java program runs inside a `class` starting at `public static void main(String[] args)` using statically typed variables.",
+                    "* **Runnable Example:**\n```java\npublic class Main {\n    public static void main(String[] args) {\n        String name = \"Student\";\n        System.out.println(\"Hello \" + name + \" — Step 1\");\n    }\n}\n```\n\nSay **\"step 2\"** for Loops & Methods!"
+                )
+                2 -> StepLesson(
+                    "Java Step 2: Conditionals & Loops",
+                    "**Step 2 of Java: Conditionals & Loops**\n\nJava uses `if / else` and typed `for` / `while` loops for deterministic iteration.",
+                    "* **Runnable Example:**\n```java\nfor (int i = 1; i <= 3; i++) {\n    if (i % 2 == 1) System.out.println(\"Odd: \" + i);\n}\n```\n\nSay **\"step 3\"** for Classes & Objects!"
+                )
+                3 -> StepLesson(
+                    "Java Step 3: Classes & Constructors",
+                    "**Step 3 of Java: Objects & Constructors**\n\nConstructors initialize object fields when calling `new ClassName(...)`.",
+                    "* **Runnable Example:**\n```java\nclass Student {\n    String name;\n    Student(String n) { this.name = n; }\n}\n```\n\nSay **\"step 4\"** for Collections (`ArrayList` / `HashMap`)!"
+                )
+                else -> StepLesson(
+                    "Java Step 4: ArrayList & HashMap",
+                    "**Step 4 of Java: Dynamic Collections**\n\nUse `ArrayList` for resizable lists and `HashMap` for O(1) key-value lookups.",
+                    "* **Runnable Example:**\n```java\nimport java.util.*;\nvar map = new HashMap<String, Integer>();\nmap.put(\"Java\", 100);\nSystem.out.println(map.get(\"Java\"));\n```"
+                )
+            }
+            "Kotlin" -> when (clampedStep) {
+                1 -> StepLesson(
+                    "Kotlin Step 1: val/var & main()",
+                    "**Step 1 of Kotlin: `val`, `var` & `fun main()`**\n\nKotlin uses `val` for immutable references, `var` for mutable variables, and `println()` for output.",
+                    "* **Runnable Example:**\n```kotlin\nfun main() {\n    val language = \"Kotlin\"\n    println(\"Learning \$language — Step 1\")\n}\n```\n\nSay **\"step 2\"** for Null Safety & `when`!"
+                )
+                2 -> StepLesson(
+                    "Kotlin Step 2: Null Safety & when()",
+                    "**Step 2 of Kotlin: Null Safety (`?.`, `?:`) & `when`**\n\nNullable types (`String?`) prevent `NullPointerException` at compile time using safe calls (`?.`) and the Elvis operator (`?:`).",
+                    "* **Runnable Example:**\n```kotlin\nfun main() {\n    val nickname: String? = null\n    println(nickname ?: \"Guest\")\n}\n```\n\nSay **\"step 3\"** for Data Classes & Collections!"
+                )
+                3 -> StepLesson(
+                    "Kotlin Step 3: Data Classes & Collections",
+                    "**Step 3 of Kotlin: `data class` & List Operations**\n\n`data class` auto-generates `equals`, `hashCode`, `toString`, and `copy()` in one line.",
+                    "* **Runnable Example:**\n```kotlin\ndata class Topic(val id: Int, val name: String)\nval t = Topic(1, \"Coroutines\")\nprintln(t)\n```\n\nSay **\"step 4\"** for Lambdas & Coroutines!"
+                )
+                else -> StepLesson(
+                    "Kotlin Step 4: Extension Functions & Lambdas",
+                    "**Step 4 of Kotlin: Higher-Order Functions & Extensions**\n\nFilter, transform, and extend classes cleanly using Kotlin's concise lambdas.",
+                    "* **Runnable Example:**\n```kotlin\nval evens = (1..6).filter { it % 2 == 0 }\nprintln(evens) // [2, 4, 6]\n```"
+                )
+            }
+            "SQL" -> when (clampedStep) {
+                1 -> StepLesson(
+                    "SQL Step 1: CREATE TABLE & SELECT",
+                    "**Step 1 of SQL: Tables, `INSERT` & `SELECT`**\n\nSQL organizes records in tables of rows and columns. Start by creating a table, inserting rows, and filtering with `WHERE`.",
+                    "* **Example:**\n```sql\nCREATE TABLE students (id INT PRIMARY KEY, name VARCHAR(50), marks INT);\nINSERT INTO students VALUES (1, 'Kishore', 92);\nSELECT name, marks FROM students WHERE marks >= 80;\n```\n\nSay **\"step 2\"** for `GROUP BY` & Aggregates!"
+                )
+                2 -> StepLesson(
+                    "SQL Step 2: Aggregates & GROUP BY",
+                    "**Step 2 of SQL: `COUNT`, `AVG` & `GROUP BY`**\n\nGroup rows by a category column to compute summaries like totals, averages, and counts.",
+                    "* **Example:**\n```sql\nSELECT dept, AVG(salary) AS avg_sal\nFROM employees\nGROUP BY dept\nHAVING AVG(salary) > 50000;\n```\n\nSay **\"step 3\"** for `INNER JOIN` & `LEFT JOIN`!"
+                )
+                3 -> StepLesson(
+                    "SQL Step 3: Relational JOINs",
+                    "**Step 3 of SQL: Combining Tables with `JOIN`**\n\n`INNER JOIN` returns matching rows across tables; `LEFT JOIN` keeps every row from the left table.",
+                    "* **Example:**\n```sql\nSELECT s.name, d.dept_name\nFROM students s\nLEFT JOIN departments d ON s.dept_id = d.id;\n```\n\nSay **\"step 4\"** for Indexes & Window Functions!"
+                )
+                else -> StepLesson(
+                    "SQL Step 4: Indexes & Window Functions",
+                    "**Step 4 of SQL: B-Tree Indexes & `DENSE_RANK()`**\n\nUse indexes on filter columns for O(log N) seeks and window functions for ranking without collapsing rows.",
+                    "* **Example:**\n```sql\nSELECT name, salary, DENSE_RANK() OVER (ORDER BY salary DESC) AS rnk FROM employees;\n```"
+                )
+            }
+            "DSA" -> when (clampedStep) {
+                1 -> StepLesson(
+                    "DSA Step 1: Arrays & Time Complexity",
+                    "**Step 1 of DSA: Big-O Complexity & Two Pointers**\n\nArrays give O(1) index access. Scanning with two pointers solves sorted pair problems in O(N) time and O(1) space.",
+                    "* **Runnable Example:**\n```python\narr = [2, 4, 7, 11]\nl, r = 0, len(arr) - 1\nwhile l < r and arr[l] + arr[r] != 9:\n    if arr[l] + arr[r] < 9: l += 1\n    else: r -= 1\nprint(l, r)\n```\n\nSay **\"step 2\"** for Hash Maps & Stacks!"
+                )
+                2 -> StepLesson(
+                    "DSA Step 2: Hash Maps & Stacks",
+                    "**Step 2 of DSA: Hash Maps (O(1) Lookup) & LIFO Stacks**\n\nHash tables trade memory for O(1) average lookup; stacks undo recent states and validate nested brackets.",
+                    "* **Runnable Example:**\n```python\nseen = {}\nfor i, x in enumerate([2, 7, 11]):\n    if 9 - x in seen: print([seen[9 - x], i])\n    seen[x] = i\n```\n\nSay **\"step 3\"** for Binary Search & Recursion!"
+                )
+                3 -> StepLesson(
+                    "DSA Step 3: Binary Search",
+                    "**Step 3 of DSA: Binary Search (O(log N))**\n\nHalve a sorted array every iteration by checking the middle index.",
+                    "* **Runnable Example:**\n```python\ndef bs(a, t):\n    l, r = 0, len(a) - 1\n    while l <= r:\n        m = (l + r) // 2\n        if a[m] == t: return m\n        l, r = (m + 1, r) if a[m] < t else (l, m - 1)\n    return -1\n```\n\nSay **\"step 4\"** for Trees, Graphs & BFS!"
+                )
+                else -> StepLesson(
+                    "DSA Step 4: BFS Graph Traversal",
+                    "**Step 4 of DSA: Breadth-First Search (BFS)**\n\nUse a Queue (`deque`) to visit shortest unweighted paths level by level.",
+                    "* **Runnable Example:**\n```python\nfrom collections import deque\nq, seen = deque([0]), {0}\n# Pop node, visit unvisited neighbors\n```"
+                )
+            }
+            else -> when (clampedStep) {
+                1 -> StepLesson(
+                    "Aptitude Step 1: Percentages & Ratios",
+                    "**Step 1 of Aptitude: Fast Percentages & Fractions**\n\nMemorize key fraction equivalents (`1/2 = 50%`, `1/4 = 25%`, `1/8 = 12.5%`, `1/6 = 16.67%`) to solve percentage problems in seconds.",
+                    "* **Quick Example:**\n`25% of 320` = `1/4 × 320 = 80`.\nNet change shortcut: `a + b + (a×b)/100`.\n\nSay **\"step 2\"** for Time, Speed & Distance!"
+                )
+                2 -> StepLesson(
+                    "Aptitude Step 2: Speed, Distance & Time",
+                    "**Step 2 of Aptitude: Unit Conversion & Relative Speed**\n\nConvert `km/h` to `m/s` by multiplying by `5/18` (`m/s` to `km/h` by `18/5`).",
+                    "* **Quick Example:**\n`72 km/h × 5/18 = 20 m/s`.\nA 200m train at 20 m/s crosses a pole in `200 / 20 = 10 seconds`.\n\nSay **\"step 3\"** for Time & Work (LCM Method)!"
+                )
+                3 -> StepLesson(
+                    "Aptitude Step 3: Time & Work (LCM)",
+                    "**Step 3 of Aptitude: Total Work = LCM(Days)**\n\nInstead of fractions, take the LCM of individual days as Total Units of Work to find daily efficiency cleanly.",
+                    "* **Quick Example:**\nA takes 10d, B takes 15d -> Total = `LCM(10,15) = 30 units`.\nA = 3 u/day, B = 2 u/day -> Together = `30 / 5 = 6 days`.\n\nSay **\"step 4\"** for Probability & Combinations!"
+                )
+                else -> StepLesson(
+                    "Aptitude Step 4: Permutations & Probability",
+                    "**Step 4 of Aptitude: Counting & Probability**\n\n`P(Event) = Favorable Outcomes / Total Outcomes`. Use `nCr` when order doesn't matter and `nPr` when order matters.",
+                    "* **Quick Example:**\nProbability of getting at least 1 head in 2 coin tosses = `1 - P(TT) = 1 - 1/4 = 3/4`."
+                )
+            }
+        }
+
+        recordTurn(
+            "$subject Step $clampedStep",
+            KnowledgeChunk(
+                chunkId = "step_${subject}_${clampedStep}_${System.currentTimeMillis()}",
+                subject = subject,
+                chapter = "Basics · Step $clampedStep",
+                topic = lesson.topic,
+                definition = lesson.body,
+                content = "${lesson.body}\n\n${lesson.code}"
+            )
+        )
+        lastAssistantMessage = "${lesson.body}\n\n${lesson.code}"
+        return LocalAiResponse(
+            paragraph1 = lesson.body,
+            paragraph2 = lesson.code,
+            matchedSubject = subject,
+            matchedChapter = "Step $clampedStep",
+            matchedTopic = lesson.topic,
+            confidenceScore = 100.0,
+            isFollowUp = true
+        )
+    }
+
+    private fun isAnySubjectFollowUp(normalized: String): Boolean {
+        val q = normalized.trim()
+        return q == "any subject" || q == "any subjects" ||
+            q == "any subject?" || q == "any subjects?" ||
+            q.startsWith("any subject ") || q.contains("any other subject") || q.contains("any custom subject")
+    }
+
+    private fun checkFromScratchFollowUp(lowerQuery: String, normalized: String): LocalAiResponse? {
+        if (normalized.startsWith("how to")) return null
+        val isScratch = Regex("\\b(?:go\\s+from\\s+scratch|from\\s+scratch|start\\s+from\\s+(?:the\\s+)?basics?|from\\s+basics?|start\\s+from\\s+beginning|teach\\s+from\\s+zero)\\b")
+            .containsMatchIn(normalized)
+        val isWantStudyLang = Regex("\\b(?:want\\s+(?:to\\s+)?study|study\\s+about|start\\s+learning|teach\\s+me|learn)\\s+(?:about\\s+)?(?:python|c\\s+programming|c|java|kotlin|sql)\\b")
+            .containsMatchIn(normalized)
+        if (!isScratch && !isWantStudyLang) return null
+
+        val lastTurnText = synchronized(contextHistory) {
+            contextHistory.takeLast(3).joinToString(" ") { "${it.userQuery} ${it.matchedSubject} ${it.matchedTopic}" }
+        }
+        val contextBlob = "$lowerQuery $lastTurnText $lastAssistantMessage".lowercase(Locale.ROOT)
+        return when {
+            Regex("\\bc\\s+programming\\b|\\bstdio\\.h\\b|\\bprintf\\b|\\bwhat is c\\b|\\bc language\\b").containsMatchIn(contextBlob) ||
+                Regex("\\b(?:study|learn|teach\\s+me)\\s+(?:about\\s+)?c\\b").containsMatchIn(normalized) ||
+                lowerQuery.contains(" c ") -> {
+                LocalAiResponse(
+                    paragraph1 = "Awesome, let's dive into C! 🚀 **Lesson 1 (Basics: Variables, Data Types & `printf`)**\n\nEvery C program starts inside `main()`, declares typed variables (`int`, `float`, `char`), and uses `printf()` from `<stdio.h>` for output.",
+                    paragraph2 = "```c\n#include <stdio.h>\n\nint main() {\n    int age = 20;\n    float score = 92.5;\n    printf(\"Age: %d, Score: %.1f\\n\", age, score);\n    return 0;\n}\n```\n\nReady for Step 2 (if/else & loops), or want to try a quick practice question first?",
+                    matchedSubject = "C Programming",
+                    matchedChapter = "Basics · Step 1",
+                    matchedTopic = "C Basics: Variables & printf",
+                    confidenceScore = 100.0,
+                    isFollowUp = true
+                )
+            }
+            contextBlob.contains("python") -> {
+                LocalAiResponse(
+                    paragraph1 = "Awesome, let's dive into Python! 🚀 **Lesson 1 (Basics: Variables, Data Types & Print)**\n\nPython lets you store values in variables without explicit type keywords (`int`, `str`, `float`, `list`) and displays output cleanly with `print()`.",
+                    paragraph2 = "```python\nname = \"Student\"\nstep = 1\nprint(f\"Hello {name}, starting Python Step {step}!\")\n```\n\nReady for Step 2 (if/else & loops), or want to try a quick practice question first?",
+                    matchedSubject = "Python",
+                    matchedChapter = "Basics · Step 1",
+                    matchedTopic = "Python Basics: Variables & print",
+                    confidenceScore = 100.0,
+                    isFollowUp = true
+                )
+            }
+            contextBlob.contains("kotlin") -> {
+                LocalAiResponse(
+                    paragraph1 = "Awesome, let's dive into Kotlin! 🚀 **Lesson 1 (Basics: `val`/`var` & `fun main()`)**\n\nKotlin uses `val` for read-only values, `var` for mutable variables, and `println()` inside `fun main()`.",
+                    paragraph2 = "```kotlin\nfun main() {\n    val language = \"Kotlin\"\n    var step = 1\n    println(\"Learning \$language - Step \$step\")\n}\n```\n\nReady for Step 2 (if/else & loops), or want to try a quick practice question first?",
+                    matchedSubject = "Kotlin",
+                    matchedChapter = "Basics · Step 1",
+                    matchedTopic = "Kotlin Basics: val, var & main",
+                    confidenceScore = 100.0,
+                    isFollowUp = true
+                )
+            }
+            contextBlob.contains("java") && !contextBlob.contains("javascript") -> {
+                LocalAiResponse(
+                    paragraph1 = "Awesome, let's dive into Java! 🚀 **Lesson 1 (Basics: Classes, `main()` & Variables)**\n\nJava programs run inside a `class` starting at `public static void main(String[] args)` using typed variables like `int` and `String`.",
+                    paragraph2 = "```java\npublic class Main {\n    public static void main(String[] args) {\n        String name = \"Student\";\n        System.out.println(\"Welcome to Java, \" + name);\n    }\n}\n```\n\nReady for Step 2 (if/else & loops), or want to try a quick practice question first?",
+                    matchedSubject = "Java",
+                    matchedChapter = "Basics · Step 1",
+                    matchedTopic = "Java Basics: Class & Variables",
+                    confidenceScore = 100.0,
+                    isFollowUp = true
+                )
+            }
+            contextBlob.contains("sql") -> {
+                LocalAiResponse(
+                    paragraph1 = "Awesome, let's dive into SQL! 🚀 **Lesson 1 (Basics: Tables, `SELECT` & `WHERE`)**\n\nSQL organizes data into tables of rows and columns. Start with creating a table, inserting a row, and querying with `SELECT` and `WHERE`.",
+                    paragraph2 = "```sql\nCREATE TABLE students (id INT PRIMARY KEY, name VARCHAR(50), marks INT);\nINSERT INTO students VALUES (1, 'Kishore', 92);\nSELECT name, marks FROM students WHERE marks >= 80;\n```\n\nReady for Step 2 (JOINs & GROUP BY), or want to try a quick practice question first?",
+                    matchedSubject = "SQL",
+                    matchedChapter = "Basics · Step 1",
+                    matchedTopic = "SQL Basics: SELECT & WHERE",
+                    confidenceScore = 100.0,
+                    isFollowUp = true
+                )
+            }
+            else -> null
+        }
+    }
+
     companion object {
         const val OUT_OF_SCOPE_RESPONSE =
-            "I don't have the exact answer for that yet. Try asking a specific question in Python, SQL, AI, Aptitude, DSA, Java, OS/CN, or Android!"
+            "I'm **SYNAPSE AI**, your study & placement companion with Learn modules, Quizzes, Mistake Vault, 3D Notes, Focus Timer, Analytics, and PDF Reports—ask me any coding, CS, math, or study question and we'll dive right in!"
 
         private const val TAG = "LocalAIEngine"
         private const val MAX_CONTEXT_TURNS = 5
