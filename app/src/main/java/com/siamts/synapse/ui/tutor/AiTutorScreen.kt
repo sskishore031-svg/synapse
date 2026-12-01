@@ -250,6 +250,7 @@ fun AiTutorScreen(
             transcribedSpeech = transcribedSpeech,
             onQueryChange = { viewModel.onInputQueryChanged(it) },
             onSendMessage = { viewModel.onSendMessage() },
+            onSendQuery = { viewModel.onSendMessage(it) },
             onNewChat = { viewModel.onNewChat() },
             onOpenHistory = { viewModel.toggleHistorySheet(true) },
             onPromptClick = { viewModel.onPromptClicked(it) },
@@ -402,6 +403,7 @@ fun AiTutorContent(
     transcribedSpeech: String = "",
     onQueryChange: (String) -> Unit,
     onSendMessage: () -> Unit,
+    onSendQuery: (String) -> Unit = { onSendMessage() },
     onNewChat: () -> Unit = {},
     onOpenHistory: () -> Unit = {},
     onPromptClick: (String) -> Unit,
@@ -443,7 +445,12 @@ fun AiTutorContent(
 
     LaunchedEffect(uiState.messages.size, lastMessageTextLength, uiState.isGenerating) {
         if (uiState.messages.isNotEmpty()) {
-            listState.animateScrollToItem(listState.layoutInfo.totalItemsCount.coerceAtLeast(1) - 1)
+            val targetIdx = listState.layoutInfo.totalItemsCount.coerceAtLeast(1) - 1
+            if (uiState.isGenerating) {
+                listState.scrollToItem(targetIdx)
+            } else {
+                listState.animateScrollToItem(targetIdx)
+            }
         }
     }
 
@@ -585,7 +592,11 @@ fun AiTutorContent(
                                 .fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            items(items = uiState.messages, key = { it.id }) { message ->
+                            items(
+                                items = uiState.messages,
+                                key = { it.id },
+                                contentType = { it.isUser }
+                            ) { message ->
                                 if (message.isUser) {
                                     UserMessageBubble(message = message)
                                 } else if (message.isSavedNoteCard) {
@@ -646,191 +657,24 @@ fun AiTutorContent(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // Hands-Free Locked Recording Bar OR Regular Floating Input Bar
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .imePadding()
-                            .padding(bottom = 8.dp)
-                    ) {
-                        if (isLockedMic) {
-                            HandsFreeVoiceDock(
-                                timerSeconds = holdTimerSeconds,
-                                onCancel = onCancelLockedRecording,
-                                onSend = onSendLockedRecording
-                            )
-                        } else {
-                            // Ultra-Clean Chat Input Bar (minHeight = 48.dp, multi-line 4 max, 0 cursor clipping)
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(28.dp))
-                                    .background(inputCardBgColor)
-                                    .border(
-                                        width = 1.dp,
-                                        color = if (isHoldingMic) Color(0xFF00F0FF) else if (isDark) CyanGlow.copy(alpha = 0.35f) else Color(0xFFCBD5E1),
-                                        shape = RoundedCornerShape(28.dp)
-                                    )
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    val canSend = uiState.inputQuery.isNotBlank() && !uiState.isGenerating
-
-                                    if (isHoldingMic) {
-                                        // Live Pulsing Hold-to-Talk Status Banner
-                                        Row(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .padding(horizontal = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(8.dp)
-                                                    .background(Color(0xFFEF4444), CircleShape)
-                                            )
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            Text(
-                                                text = formatTimer(holdTimerSeconds),
-                                                color = if (isDark) CyanGlow else BlueAccent,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            Text(
-                                                text = transcribedSpeech.ifBlank { "Listening... Speak your doubt now 🎙️" },
-                                                color = if (transcribedSpeech.isNotBlank()) inputTextColor else Color(0xFF94A3B8),
-                                                fontSize = 12.sp,
-                                                fontWeight = if (transcribedSpeech.isNotBlank()) FontWeight.Medium else FontWeight.Normal,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    } else {
-                                        OutlinedTextField(
-                                            value = uiState.inputQuery,
-                                            onValueChange = onQueryChange,
-                                            placeholder = {
-                                                Text(
-                                                    text = if (uiState.isGenerating) "SYNAPSE AI is thinking..." else "Ask SYNAPSE AI anything...",
-                                                    color = Color(0xFF94A3B8),
-                                                    fontSize = 14.sp,
-                                                )
-                                            },
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .defaultMinSize(minHeight = 48.dp),
-                                            shape = RoundedCornerShape(24.dp),
-                                            colors = OutlinedTextFieldDefaults.colors(
-                                                focusedBorderColor = Color.Transparent,
-                                                unfocusedBorderColor = Color.Transparent,
-                                                focusedContainerColor = Color.Transparent,
-                                                unfocusedContainerColor = Color.Transparent,
-                                                focusedTextColor = inputTextColor,
-                                                unfocusedTextColor = inputTextColor,
-                                            ),
-                                            singleLine = false,
-                                            maxLines = 4,
-                                        )
-                                    }
-
-                                    // WhatsApp-Style Hold-to-Talk Mic with Slide-to-Lock Gesture
-                                    Box(
-                                        modifier = Modifier
-                                            .size(40.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                brush = if (isHoldingMic) {
-                                                    Brush.radialGradient(listOf(SunsetOrange, AmberGold))
-                                                } else {
-                                                    Brush.radialGradient(
-                                                        listOf(SunsetOrange.copy(alpha = 0.25f), AmberGold.copy(alpha = 0.15f))
-                                                    )
-                                                }
-                                            )
-                                            .border(
-                                                1.dp,
-                                                if (isHoldingMic) SunsetOrange else SunsetOrange.copy(alpha = 0.4f),
-                                                CircleShape
-                                            )
-                                            .pointerInput(Unit) {
-                                                awaitPointerEventScope {
-                                                    while (true) {
-                                                        val down = awaitFirstDown(requireUnconsumed = false)
-                                                        val startTime = System.currentTimeMillis()
-                                                        var isLocked = false
-                                                        var totalDragY = 0f
-
-                                                        val success = onMicTouchDown()
-                                                        if (!success) continue
-
-                                                        while (true) {
-                                                            val event = awaitPointerEvent()
-                                                            val change = event.changes.firstOrNull() ?: break
-                                                            if (!change.pressed) {
-                                                                if (!isLocked) {
-                                                                    val duration = System.currentTimeMillis() - startTime
-                                                                    onMicTouchUp(duration)
-                                                                }
-                                                                break
-                                                            }
-                                                            val dragY = change.position.y - down.position.y
-                                                            totalDragY = dragY
-                                                            if (totalDragY < -100f && !isLocked) {
-                                                                isLocked = true
-                                                                onMicSlideLocked()
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Mic,
-                                            contentDescription = "Hold to talk or tap for Live Voice",
-                                            tint = if (isHoldingMic) Color.White else if (isDark) AmberGold else SunsetOrange,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-
-                                    Spacer(modifier = Modifier.width(6.dp))
-
-                                    // Send Button (Instant 0ms clear & send)
-                                    Box(
-                                        modifier = Modifier
-                                            .size(40.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                brush = if (canSend) {
-                                                    Brush.horizontalGradient(listOf(SunsetOrange, SunsetOrangeEnd, AmberGold))
-                                                } else {
-                                                    Brush.horizontalGradient(
-                                                        listOf(
-                                                            Color(0xFF94A3B8).copy(alpha = 0.35f),
-                                                            Color(0xFFCBD5E1).copy(alpha = 0.35f)
-                                                        )
-                                                    )
-                                                }
-                                            )
-                                            .clickable(enabled = canSend) { onSendMessage() },
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Rounded.Send,
-                                            contentDescription = "Send",
-                                            tint = Color.White.copy(alpha = if (canSend) 1f else 0.5f),
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // Hands-Free Locked Recording Bar OR Isolated Bottom Input Bar (0 LazyColumn recompositions per keystroke)
+                    ChatInputBar(
+                        currentSessionId = uiState.currentSessionId,
+                        isGenerating = uiState.isGenerating,
+                        isHoldingMic = isHoldingMic,
+                        isLockedMic = isLockedMic,
+                        holdTimerSeconds = holdTimerSeconds,
+                        transcribedSpeech = transcribedSpeech,
+                        inputCardBgColor = inputCardBgColor,
+                        inputTextColor = inputTextColor,
+                        isDark = isDark,
+                        onSendQuery = onSendQuery,
+                        onMicTouchDown = onMicTouchDown,
+                        onMicSlideLocked = onMicSlideLocked,
+                        onMicTouchUp = onMicTouchUp,
+                        onCancelLockedRecording = onCancelLockedRecording,
+                        onSendLockedRecording = onSendLockedRecording
+                    )
                 }
             }
         }
@@ -838,6 +682,214 @@ fun AiTutorContent(
 }
 
 
+
+@Composable
+private fun ChatInputBar(
+    currentSessionId: String,
+    isGenerating: Boolean,
+    isHoldingMic: Boolean,
+    isLockedMic: Boolean,
+    holdTimerSeconds: Int,
+    transcribedSpeech: String,
+    inputCardBgColor: Color,
+    inputTextColor: Color,
+    isDark: Boolean,
+    onSendQuery: (String) -> Unit,
+    onMicTouchDown: () -> Boolean,
+    onMicSlideLocked: () -> Unit,
+    onMicTouchUp: (Long) -> Unit,
+    onCancelLockedRecording: () -> Unit,
+    onSendLockedRecording: () -> Unit,
+) {
+    var draftQuery by remember(currentSessionId) { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(bottom = 8.dp)
+    ) {
+        if (isLockedMic) {
+            HandsFreeVoiceDock(
+                timerSeconds = holdTimerSeconds,
+                onCancel = onCancelLockedRecording,
+                onSend = onSendLockedRecording
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(28.dp))
+                    .background(inputCardBgColor)
+                    .border(
+                        width = 1.dp,
+                        color = if (isHoldingMic) Color(0xFF00F0FF) else if (isDark) CyanGlow.copy(alpha = 0.35f) else Color(0xFFCBD5E1),
+                        shape = RoundedCornerShape(28.dp)
+                    )
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val canSend = draftQuery.isNotBlank() && !isGenerating
+
+                    if (isHoldingMic) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .background(Color(0xFFEF4444), CircleShape)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = formatTimer(holdTimerSeconds),
+                                color = if (isDark) CyanGlow else BlueAccent,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = transcribedSpeech.ifBlank { "Listening... Speak your doubt now 🎙️" },
+                                color = if (transcribedSpeech.isNotBlank()) inputTextColor else Color(0xFF94A3B8),
+                                fontSize = 12.sp,
+                                fontWeight = if (transcribedSpeech.isNotBlank()) FontWeight.Medium else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = draftQuery,
+                            onValueChange = { draftQuery = it },
+                            placeholder = {
+                                Text(
+                                    text = if (isGenerating) "SYNAPSE AI is thinking..." else "Ask SYNAPSE AI anything...",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 14.sp,
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp),
+                            shape = RoundedCornerShape(24.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Color.Transparent,
+                                unfocusedBorderColor = Color.Transparent,
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                focusedTextColor = inputTextColor,
+                                unfocusedTextColor = inputTextColor,
+                            ),
+                            singleLine = false,
+                            maxLines = 4,
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(
+                                brush = if (isHoldingMic) {
+                                    Brush.radialGradient(listOf(SunsetOrange, AmberGold))
+                                } else {
+                                    Brush.radialGradient(
+                                        listOf(SunsetOrange.copy(alpha = 0.25f), AmberGold.copy(alpha = 0.15f))
+                                    )
+                                }
+                            )
+                            .border(
+                                1.dp,
+                                if (isHoldingMic) SunsetOrange else SunsetOrange.copy(alpha = 0.4f),
+                                CircleShape
+                            )
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        val startTime = System.currentTimeMillis()
+                                        var isLocked = false
+                                        var totalDragY = 0f
+
+                                        val success = onMicTouchDown()
+                                        if (!success) continue
+
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull() ?: break
+                                            if (!change.pressed) {
+                                                if (!isLocked) {
+                                                    val duration = System.currentTimeMillis() - startTime
+                                                    onMicTouchUp(duration)
+                                                }
+                                                break
+                                            }
+                                            val dragY = change.position.y - down.position.y
+                                            totalDragY = dragY
+                                            if (totalDragY < -100f && !isLocked) {
+                                                isLocked = true
+                                                onMicSlideLocked()
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = "Hold to talk or tap for Live Voice",
+                            tint = if (isHoldingMic) Color.White else if (isDark) AmberGold else SunsetOrange,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(
+                                brush = if (canSend) {
+                                    Brush.horizontalGradient(listOf(SunsetOrange, SunsetOrangeEnd, AmberGold))
+                                } else {
+                                    Brush.horizontalGradient(
+                                        listOf(
+                                            Color(0xFF94A3B8).copy(alpha = 0.35f),
+                                            Color(0xFFCBD5E1).copy(alpha = 0.35f)
+                                        )
+                                    )
+                                }
+                            )
+                            .clickable(enabled = canSend) {
+                                val textToSend = draftQuery.trim()
+                                if (textToSend.isNotEmpty()) {
+                                    draftQuery = ""
+                                    onSendQuery(textToSend)
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = "Send",
+                            tint = Color.White.copy(alpha = if (canSend) 1f else 0.5f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
 
 /**
  * Modern User Message Bubble (Vibrant Cyan-to-Violet gradient pill aligned right).
