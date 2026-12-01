@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.siamts.synapse.data.remote.RetrofitClient
+import com.siamts.synapse.ui.components.UserAvatarCircle
 import com.siamts.synapse.ui.theme.AmberGold
 import com.siamts.synapse.ui.theme.DarkBackgroundBottom
 import com.siamts.synapse.ui.theme.DarkBackgroundTop
@@ -78,6 +79,7 @@ fun PersonalInfoScreen(
     initialPhone: String = "+91 98765-43210",
     initialBio: String = "Learning, exploring and building a better version of myself.",
     initialPhotoUri: String? = null,
+    userId: Int = 1,
     isSaving: Boolean = false,
     errorMessage: String? = null,
     onBackClick: () -> Unit,
@@ -107,7 +109,7 @@ fun PersonalInfoScreen(
     if (selectedPhotoForCrop != null) {
         ImageCropDialog(
             imageUri = selectedPhotoForCrop!!,
-            userId = 1,
+            userId = userId.takeIf { it > 0 } ?: 1,
             onCropSuccess = { croppedUri ->
                 selectedPhotoForCrop = null
                 photoUri = croppedUri
@@ -258,32 +260,21 @@ fun PersonalInfoScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                Box(
+                                UserAvatarCircle(
+                                    photoUri = if (isPhotoRemoved) null else photoUri,
+                                    initials = initials,
+                                    userId = userId,
+                                    contentDescription = "Profile Picture",
+                                    initialsColor = SunsetOrange,
+                                    initialsFontSize = 28.sp,
+                                    initialsFontWeight = FontWeight.Bold,
                                     modifier = Modifier
                                         .size(80.dp)
                                         .clip(CircleShape)
                                         .background(SunsetOrange.copy(alpha = 0.2f), CircleShape)
                                         .border(2.5.dp, SunsetOrange, CircleShape)
-                                        .clickable { showPhotoZoomDialog = true },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    val resolvedPhoto = RetrofitClient.resolveImageModel(photoUri) ?: photoUri
-                                    if (!isPhotoRemoved && resolvedPhoto != null && (resolvedPhoto !is String || resolvedPhoto.isNotEmpty())) {
-                                        AsyncImage(
-                                            model = resolvedPhoto,
-                                            contentDescription = "Profile Picture",
-                                            modifier = Modifier.fillMaxSize().clip(CircleShape),
-                                            contentScale = ContentScale.Crop
-                                        )
-                                    } else {
-                                        Text(
-                                            text = initials,
-                                            color = SunsetOrange,
-                                            fontSize = 28.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
+                                        .clickable { showPhotoZoomDialog = true }
+                                )
 
                                 Spacer(modifier = Modifier.height(8.dp))
 
@@ -475,6 +466,7 @@ fun PersonalInfoScreen(
     initialPhone: String = "+91 98765-43210",
     initialBio: String = "Learning, exploring and building a better version of myself.",
     initialPhotoUri: String? = null,
+    userId: Int = 1,
     isSaving: Boolean = false,
     errorMessage: String? = null,
     onBackClick: () -> Unit,
