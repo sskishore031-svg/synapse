@@ -224,10 +224,10 @@ object DeepTechnicalKnowledgeBase {
             }
 
             IntentModifier.STANDARD -> {
-                // Structured Definition + Key Points + Practical Code/SQL Example (Deduplicated bullets)
+                // Crisp definition in paragraph1; deduplicated keyPoints + example + tip in paragraph2
                 LocalAiResponse(
-                    paragraph1 = "* **Concept & Definition** (${entry.subject} · ${entry.topic})\n${entry.crispDefinition}\n\n* **Core Principles & Architecture:**\n${entry.keyPoints}",
-                    paragraph2 = "* **Practical Example & Code Snippet:**\n${entry.codeExample}\n\n* **Placement Interview Tip & Takeaway:**\nHigh-yield placement interview topic: master syntax invariants, algorithmic time/space bounds, and real-world failure modes.",
+                    paragraph1 = "* **Concept & Definition** (${entry.subject} · ${entry.topic})\n${entry.crispDefinition}",
+                    paragraph2 = "* **Core Principle & Formula:**\n${entry.keyPoints}\n\n* **Practical Example & Code Snippet:**\n${entry.codeExample}\n\n* **Placement Interview Tip & Takeaway:**\nHigh-yield placement interview topic: master syntax invariants, algorithmic time/space bounds, and real-world failure modes.",
                     matchedSubject = entry.subject,
                     matchedChapter = entry.chapter,
                     matchedTopic = entry.topic,
