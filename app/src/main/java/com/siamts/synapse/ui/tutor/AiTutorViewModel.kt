@@ -1,6 +1,7 @@
 package com.siamts.synapse.ui.tutor
 
 import android.content.Context
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.siamts.synapse.SynapseApplication
@@ -39,6 +40,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.UUID
 
@@ -100,17 +103,35 @@ class AiTutorViewModel(
         val manager = sessionManager ?: SessionManager.getInstanceOrNull() ?: return
         scope.launch {
             manager.sessionStateFlow.collect { sessionState ->
-                val newUserId = when (sessionState) {
-                    is com.siamts.synapse.data.local.AuthSessionState.Authenticated -> sessionState.user.id
-                    else -> 0
-                }
-                if (newUserId > 0 && newUserId != currentUserId) {
-                    // Account switched — clear all in-memory chat state and reload for new user
-                    currentUserId = newUserId
-                    currentSessionId = UUID.randomUUID().toString()
-                    _uiState.update { AiTutorUiState() }
-                    localAiEngine.resetContext()
-                    loadHistory()
+                when (sessionState) {
+                    is com.siamts.synapse.data.local.AuthSessionState.Authenticated -> {
+                        val newUserId = sessionState.user.id
+                        val newName = sessionState.user.name.trim().ifBlank { "Student" }
+                        if (newUserId > 0 && newUserId != currentUserId) {
+                            // Account switched — clear all in-memory chat state & AI persona memory and reload for new user
+                            currentUserId = newUserId
+                            currentSessionId = UUID.randomUUID().toString()
+                            cachedAccountName = newName
+                            _uiState.update { AiTutorUiState() }
+                            localAiEngine.resetContext(clearUserIdentity = true)
+                            loadHistory()
+                        } else if (newName.isNotBlank() && newName != cachedAccountName) {
+                            cachedAccountName = newName
+                            localAiEngine.accountUserName = newName
+                            if (userPreferencesRepository?.getChatPreferredName().orEmpty().isBlank()) {
+                                localAiEngine.preferredName = newName
+                            }
+                            _uiState.update { it.copy(headerTag = "PERSONALIZED FOR ${newName.uppercase()}") }
+                        }
+                    }
+                    is com.siamts.synapse.data.local.AuthSessionState.Unauthenticated -> {
+                        currentUserId = 0
+                        currentSessionId = UUID.randomUUID().toString()
+                        cachedAccountName = ""
+                        _uiState.update { AiTutorUiState() }
+                        localAiEngine.resetContext(clearUserIdentity = true)
+                    }
+                    else -> Unit
                 }
             }
         }
@@ -122,10 +143,10 @@ class AiTutorViewModel(
             currentUserId = user?.id ?: 1
             val email = user?.email ?: "student@synapse.ai"
 
-            // Sync user preferences with localAiEngine
+            // Sync user preferences with localAiEngine (strictly per-user)
             val accountName = user?.name?.trim()?.takeIf { it.isNotBlank() }
                 ?: sessionManager?.getUserName()?.takeIf { it.isNotBlank() }
-                ?: "Kishore"
+                ?: "Student"
             cachedAccountName = accountName
             val savedPrefName = userPreferencesRepository?.getChatPreferredName().orEmpty()
             val activeName = savedPrefName.ifBlank { accountName }
@@ -714,9 +735,124 @@ class AiTutorViewModel(
             )
         }
 
-        // 3. Fast streaming on Dispatchers.Default (15ms per word)
+        // 3. Online-first routing (ai_tutor.php) for technical & language queries, with instant LocalAIEngine fallback
         streamingJob?.cancel()
         streamingJob = scope.launch(Dispatchers.Default) {
+            val priorAiMsg = _uiState.value.messages.lastOrNull { !it.isUser && !it.isSavedNoteCard && it.id != aiMessageId && it.text.isNotBlank() }
+            val effectiveTopic = lastTopic.ifBlank { priorAiMsg?.matchedTopic.orEmpty() }
+            val effectiveResponseText = lastResponseText.ifBlank {
+                priorAiMsg?.let { it.text + if (!it.paragraph2.isNullOrBlank()) "\n" + it.paragraph2 else "" }.orEmpty()
+            }
+            if (effectiveTopic.isNotBlank() || effectiveResponseText.isNotBlank()) {
+                localAiEngine.recordLastTopic(effectiveTopic, lastTrack, effectiveResponseText)
+            }
+
+            val priorUserMsg = _uiState.value.messages.lastOrNull { it.isUser && it.id != userMessage.id && it.text.isNotBlank() }
+            if (priorUserMsg != null) {
+                localAiEngine.recordLastUserQuery(priorUserMsg.text)
+            }
+
+            // Route ALL user messages directly to ai_tutor.php first with last 8 conversation turns,
+            // displaying the backend reply directly without passing through LocalAIEngine filters.
+            val remoteResult = try {
+                val (historyList, activeSubjectsList, email) = buildRemoteRequestMetadata(aiMessageId)
+                Log.d("SYNAPSE_AI", "POST ${com.siamts.synapse.data.remote.RetrofitClient.BASE_URL}auth/ai_tutor.php?action=chat (history=${historyList.size})")
+                withTimeoutOrNull(7000L) {
+                    withContext(Dispatchers.IO) {
+                        repository.askQuestion(
+                            question = query,
+                            userId = currentUserId,
+                            email = email,
+                            preferredName = localAiEngine.preferredName,
+                            includeFormulas = localAiEngine.includeFormulas,
+                            includeExamples = localAiEngine.includeExamples,
+                            useEmojis = localAiEngine.useEmojis,
+                            consecutiveUnclear = localAiEngine.consecutiveUnclearCount,
+                            history = historyList,
+                            availableSubjects = activeSubjectsList
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("SYNAPSE_AI", "Exception calling ai_tutor.php: ${e.message}", e)
+                null
+            }
+
+            if (remoteResult == null) {
+                Log.e("SYNAPSE_AI", "ai_tutor.php request timed out or threw exception for query='$query'; falling back to LocalAIEngine.")
+            } else {
+                remoteResult.exceptionOrNull()?.let { err ->
+                    Log.e("SYNAPSE_AI", "ai_tutor.php HTTP/network failure for query='$query': ${err.message}", err)
+                }
+            }
+            val remoteResp = remoteResult?.getOrNull()
+
+            val data = remoteResp?.data
+            val topReply = remoteResp?.reply?.trim().orEmpty()
+            val dataReply = data?.reply?.trim().orEmpty()
+            val p1 = data?.paragraph1?.trim().orEmpty()
+            val answer = data?.answer?.trim().orEmpty()
+            val p2 = data?.paragraph2?.trim().orEmpty()
+            val rawRemoteText = when {
+                topReply.isNotBlank() -> topReply
+                dataReply.isNotBlank() -> dataReply
+                p1.isNotBlank() -> p1
+                else -> answer
+            }
+            val remoteText = com.siamts.synapse.ui.tutor.components.sanitizeDisplayMath(rawRemoteText)
+            val cleanP2 = com.siamts.synapse.ui.tutor.components.sanitizeDisplayMath(p2)
+            // Prevent duplicate rendering when remoteText already includes paragraph2
+            val effectiveP2 = if (cleanP2.isNotBlank() && !remoteText.contains(cleanP2)) cleanP2 else ""
+
+            val isPureOneWordGreeting = lowerQ in setOf("hi", "hello", "hey")
+            val isRejectedGreeting = !isPureOneWordGreeting && remoteText.lowercase(Locale.ROOT).contains("i'm right here with you")
+            if (remoteText.isBlank()) {
+                Log.e("SYNAPSE_AI", "ai_tutor.php returned blank response (status=${remoteResp?.status}); falling back to LocalAIEngine.")
+            } else if (isRejectedGreeting) {
+                Log.e("SYNAPSE_AI", "ai_tutor.php returned banned greeting fallback for query='$query'; falling back to LocalAIEngine.")
+            }
+
+            if (remoteText.isNotBlank() && !isRejectedGreeting) {
+                val statusText = when {
+                    !data?.matchedTopic.isNullOrBlank() && !data?.matchedSubject.isNullOrBlank() ->
+                        "✨ SYNAPSE AI · ${data?.matchedSubject} · ${data?.matchedTopic}"
+                    !data?.matchedSubject.isNullOrBlank() -> "✨ SYNAPSE AI · ${data?.matchedSubject}"
+                    else -> "✨ SYNAPSE AI · ${data?.tutorName ?: "SYNAPSE AI"}"
+                }
+                val completedRemote = ChatMessage(
+                    id = aiMessageId,
+                    senderName = "SYNAPSE AI",
+                    text = remoteText,
+                    paragraph2 = effectiveP2.ifBlank { null },
+                    timeAgo = "Just now",
+                    isUser = false,
+                    matchedSubject = data?.matchedSubject,
+                    matchedChapter = data?.matchedChapter,
+                    matchedTopic = data?.matchedTopic,
+                    isConceptAnswer = true
+                )
+                val finalizedMessages = _uiState.value.messages.map {
+                    if (it.id == aiMessageId) completedRemote else it
+                }
+                data?.matchedTopic?.takeIf { it.isNotBlank() }?.let { lastTopic = it }
+                data?.matchedSubject?.takeIf { it.isNotBlank() }?.let { lastTrack = it }
+                lastResponseText = remoteText + if (effectiveP2.isNotBlank()) "\n$effectiveP2" else ""
+                if (isFromVoice) voiceAssistant?.speak(remoteText)
+
+                _uiState.update {
+                    it.copy(
+                        messages = finalizedMessages,
+                        aiAnswerParagraph1 = remoteText,
+                        aiAnswerParagraph2 = effectiveP2,
+                        aiThoughtStatus = statusText,
+                        isGenerating = false
+                    )
+                }
+                chatStorage?.saveMessages(currentUserId, finalizedMessages)
+                persistCurrentSession(finalizedMessages)
+                return@launch
+            }
+
             val isSlmReady = slmEngine != null && slmEngine.isModelAvailable()
             if (isSlmReady) {
                 _uiState.update { it.copy(aiThoughtStatus = "🧠 SYNAPSE SLM is thinking...") }
@@ -741,7 +877,7 @@ class AiTutorViewModel(
                     }
                 }
 
-                if (accumulated.isNotBlank()) {
+                if (accumulated.isNotBlank() && !isFallbackGreetingReply(accumulated, query)) {
                     val completedAiMessage = ChatMessage(
                         id = aiMessageId,
                         senderName = "SYNAPSE AI",
@@ -758,6 +894,9 @@ class AiTutorViewModel(
                         if (it.id == aiMessageId) completedAiMessage else it
                     }
 
+                    lastResponseText = accumulated
+                    if (isFromVoice) voiceAssistant?.speak(accumulated)
+
                     _uiState.update {
                         it.copy(
                             messages = finalizedMessages,
@@ -770,55 +909,8 @@ class AiTutorViewModel(
 
                     chatStorage?.saveMessages(currentUserId, finalizedMessages)
                     persistCurrentSession(finalizedMessages)
-
-                    try {
-                        val user = sessionManager?.getSessionUser()
-                        val email = user?.email ?: "student@synapse.ai"
-                        val historyList = _uiState.value.messages
-                            .filter { !it.isSavedNoteCard && it.text.isNotBlank() && it.id != aiMessageId }
-                            .takeLast(6)
-                            .map {
-                                AiChatMessageHistoryDto(
-                                    role = if (it.isUser) "user" else "assistant",
-                                    content = it.text + if (!it.paragraph2.isNullOrBlank()) "\n" + it.paragraph2 else ""
-                                )
-                            }
-                        val activeSubjectsList: List<String> = try {
-                            val coreTracks = listOf(
-                                "Python & Coding Logic",
-                                "SQL & Database Management",
-                                "AI & Emerging Technologies",
-                                "Quantitative & Logical Aptitude",
-                                "Data Structures & Algorithms",
-                                "Java & Object-Oriented Programming",
-                                "Operating Systems & Computer Networks",
-                                "Android Development & Mobile Architecture"
-                            )
-                            val custom = com.siamts.synapse.data.repository.SubjectCatalogRepository.getInstanceOrNull()
-                                ?.getAddedSubjects()?.map { it.name }?.filter { it !in coreTracks } ?: emptyList()
-                            coreTracks + custom
-                        } catch (_: Exception) {
-                            emptyList()
-                        }
-                        repository.askQuestion(
-                            question = query,
-                            userId = currentUserId,
-                            email = email,
-                            history = historyList,
-                            availableSubjects = activeSubjectsList
-                        )
-                    } catch (_: Exception) {}
                     return@launch
                 }
-            }
-
-            val priorAiMsg = _uiState.value.messages.lastOrNull { !it.isUser && !it.isSavedNoteCard && it.id != aiMessageId && it.text.isNotBlank() }
-            val effectiveTopic = lastTopic.ifBlank { priorAiMsg?.matchedTopic.orEmpty() }
-            val effectiveResponseText = lastResponseText.ifBlank {
-                priorAiMsg?.let { it.text + if (!it.paragraph2.isNullOrBlank()) "\n" + it.paragraph2 else "" }.orEmpty()
-            }
-            if (effectiveTopic.isNotBlank() || effectiveResponseText.isNotBlank()) {
-                localAiEngine.recordLastTopic(effectiveTopic, lastTrack, effectiveResponseText)
             }
 
             localAiEngine.streamResponse(query, delayPerWordMs = 15L).collect { streamEvent ->
@@ -852,7 +944,7 @@ class AiTutorViewModel(
                             localResponse.isGreeting -> "✨ SYNAPSE AI · Ready to explore subjects with you"
                             localResponse.isTopicSuggestion -> "✨ SYNAPSE AI · Curriculum Guide (${localResponse.matchedSubject ?: "Catalog"})"
                             localResponse.isFollowUp -> "✨ SYNAPSE AI · Context Follow-up (${localResponse.matchedTopic})"
-                            localResponse.matchedTopic != null -> "✨ SYNAPSE AI · ${localResponse.matchedSubject} · ${localResponse.matchedChapter}"
+                            localResponse.matchedTopic != null -> "✨ SYNAPSE AI · ${localResponse.matchedSubject}"
                             else -> "✨ SYNAPSE AI · Knowledge Companion"
                         }
 
@@ -919,83 +1011,67 @@ class AiTutorViewModel(
                         // Save conversation history to local storage
                         chatStorage?.saveMessages(currentUserId, finalizedMessages)
                         persistCurrentSession(finalizedMessages)
-
-                        // Async remote sync with multi-turn history
-                        try {
-                            val user = sessionManager?.getSessionUser()
-                            val email = user?.email ?: "student@synapse.ai"
-                            val historyList = _uiState.value.messages
-                                .filter { !it.isSavedNoteCard && it.text.isNotBlank() && it.id != aiMessageId }
-                                .takeLast(6)
-                                .map {
-                                    AiChatMessageHistoryDto(
-                                        role = if (it.isUser) "user" else "assistant",
-                                        content = it.text + if (!it.paragraph2.isNullOrBlank()) "\n" + it.paragraph2 else ""
-                                    )
-                                }
-                            val activeSubjectsList: List<String> = try {
-                                val coreTracks = listOf(
-                                    "Python & Coding Logic",
-                                    "SQL & Database Management",
-                                    "AI & Emerging Technologies",
-                                    "Quantitative & Logical Aptitude",
-                                    "Data Structures & Algorithms",
-                                    "Java & Object-Oriented Programming",
-                                    "Operating Systems & Computer Networks",
-                                    "Android Development & Mobile Architecture"
-                                )
-                                val custom = com.siamts.synapse.data.repository.SubjectCatalogRepository.getInstanceOrNull()
-                                    ?.getAddedSubjects()?.map { it.name }?.filter { it !in coreTracks } ?: emptyList()
-                                coreTracks + custom
-                            } catch (_: Exception) {
-                                emptyList()
-                            }
-                            val remoteResult = repository.askQuestion(
-                                question = query,
-                                userId = currentUserId,
-                                email = email,
-                                preferredName = localAiEngine.preferredName,
-                                includeFormulas = localAiEngine.includeFormulas,
-                                includeExamples = localAiEngine.includeExamples,
-                                useEmojis = localAiEngine.useEmojis,
-                                consecutiveUnclear = localAiEngine.consecutiveUnclearCount,
-                                history = historyList,
-                                availableSubjects = activeSubjectsList
-                            )
-                            remoteResult.onSuccess { remoteResp ->
-                                val answer = remoteResp.data?.answer?.trim().orEmpty()
-                                val p1 = remoteResp.data?.paragraph1?.trim().orEmpty()
-                                val p2 = remoteResp.data?.paragraph2?.trim().orEmpty()
-                                val remoteText = if (p1.isNotBlank()) p1 else answer
-                                if (remoteText.isNotBlank()) {
-                                    val updatedWithRemote = _uiState.value.messages.map { msg ->
-                                        if (msg.id == aiMessageId) {
-                                            msg.copy(
-                                                text = remoteText,
-                                                paragraph2 = p2.ifBlank { null }
-                                            )
-                                        } else msg
-                                    }
-                                    _uiState.update {
-                                        it.copy(
-                                            messages = updatedWithRemote,
-                                            aiAnswerParagraph1 = remoteText,
-                                            aiAnswerParagraph2 = p2,
-                                            aiThoughtStatus = "✨ SYNAPSE AI · ${remoteResp.data?.tutorName ?: "Online LLM"}"
-                                        )
-                                    }
-                                    chatStorage?.saveMessages(currentUserId, updatedWithRemote)
-                                    persistCurrentSession(updatedWithRemote)
-                                    lastResponseText = remoteText + if (p2.isNotBlank()) "\n$p2" else ""
-                                }
-                            }
-                        } catch (_: Exception) {
-                            // Local fallback handled on-device
-                        }
                     }
                 }
             }
         }
+    }
+
+    private suspend fun buildRemoteRequestMetadata(
+        excludeMessageId: String
+    ): Triple<List<AiChatMessageHistoryDto>, List<String>, String> {
+        val user = sessionManager?.getSessionUser()
+        val email = user?.email ?: "student@synapse.ai"
+        val historyList = _uiState.value.messages
+            .filter { !it.isSavedNoteCard && it.text.isNotBlank() && it.id != excludeMessageId }
+            .takeLast(6)
+            .map {
+                AiChatMessageHistoryDto(
+                    role = if (it.isUser) "user" else "assistant",
+                    content = it.text + if (!it.paragraph2.isNullOrBlank()) "\n" + it.paragraph2 else ""
+                )
+            }
+        val activeSubjectsList: List<String> = try {
+            val coreTracks = listOf(
+                "Python & Coding Logic",
+                "SQL & Database Management",
+                "AI & Emerging Technologies",
+                "Quantitative & Logical Aptitude",
+                "Data Structures & Algorithms",
+                "Java & Object-Oriented Programming",
+                "Operating Systems & Computer Networks",
+                "Android Development & Mobile Architecture"
+            )
+            val custom = SubjectCatalogRepository.getInstanceOrNull()
+                ?.getAddedSubjects()?.map { it.name }?.filter { it !in coreTracks } ?: emptyList()
+            coreTracks + custom
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return Triple(historyList, activeSubjectsList, email)
+    }
+
+    private fun isLocalStatefulMetaQuery(lowerQ: String): Boolean {
+        val trimmed = lowerQ.trim()
+        return lowerQ.contains("my name is") || trimmed.startsWith("call me") ||
+            lowerQ.contains("say my name") || lowerQ.contains("what is my name") || lowerQ.contains("enoda name") ||
+            lowerQ.contains("edit the profile name") || lowerQ.contains("change profile name") ||
+            lowerQ.contains("no formula") || lowerQ.contains("no example") || lowerQ.contains("no emoji")
+    }
+
+    private fun isFallbackGreetingReply(replyText: String, query: String): Boolean {
+        val lowerReply = replyText.lowercase(Locale.ROOT)
+        val isGenericGreeting = lowerReply.contains("i'm right here with you") ||
+            lowerReply.contains("im right here with you") ||
+            lowerReply.contains("right here in the digital realm") ||
+            lowerReply.contains("i am your intelligent career companion") ||
+            lowerReply.contains("i am here to guide your technical interview")
+        if (!isGenericGreeting) return false
+
+        val qLower = query.lowercase(Locale.ROOT)
+        return qLower.contains("?") ||
+            Regex("\\b(?:what|who|how|why|when|where|which|explain|define|code|program|example|syntax|difference|compare|algorithm|function|class|loop|array|pointer|api|database|sql|python|java|kotlin|cpp|csharp|javascript|typescript|dart|go|golang|rust|swift|php|html|css|react|recursion|oop|oops|dsa|git|docker|json|http|ml|ai|llm|dbms|rdbms|aptitude|any|subject|subjects|scratch|basics|learn|teach|can|do)\\b")
+                .containsMatchIn(qLower) || qLower.contains("c++") || qLower.contains("c#") || Regex("\\bc\\b").containsMatchIn(qLower)
     }
 
     /**
@@ -1155,13 +1231,36 @@ class AiTutorViewModel(
                 lower.startsWith("notes for ") || lower.contains("notes for ")
     }
 
-    private fun isQuizActionQuery(q: String): Boolean {
-        val lower = q.lowercase(Locale.ROOT)
-        return lower.contains("quiz") || lower.contains("test me") ||
-                lower.contains("practice test") || lower.contains("test my") ||
-                lower.contains("ask me 10") || lower.contains("10 questions") ||
-                lower.contains("give me 10") || lower.contains("mcq") ||
-                lower == "quiz" || lower == "take a quiz" || lower == "start quiz"
+    internal fun isQuizActionQuery(q: String): Boolean {
+        val lower = q.lowercase(Locale.ROOT).trim()
+        val clean = lower.replace(Regex("[^a-z0-9\\s]"), " ").replace(Regex("\\s+"), " ").trim()
+        val tokens = clean.split(" ").filter { it.isNotBlank() }
+
+        // Never hijack definitional questions ("what is quiz"), score sharing ("i scored 48/100 in quiz"),
+        // or gibberish keyboard mash ("hsjsjssjwkwnquizwhwhwjeje")
+        if (tokens.any { it.length >= 14 && it.contains("quiz") && it != "quiz" }) return false
+        if (Regex("\\b(?:what\\s+is|who\\s+is|how\\s+to|why\\s+is|define|explain|meaning\\s+of|scored|got|score\\s+is|marks|out\\s+of)\\b").containsMatchIn(clean) &&
+            !Regex("\\b(?:start|take|give\\s+me|give\\s+(?:a\\s+)?(?:timed\\s+)?quiz|begin|launch|quiz\\s+me|test\\s+me)\\b").containsMatchIn(clean)
+        ) {
+            return false
+        }
+
+        return clean == "quiz" ||
+            clean == "mcq" ||
+            clean == "timed quiz" ||
+            clean == "take a quiz" ||
+            clean == "take quiz" ||
+            clean == "start quiz" ||
+            clean == "start a quiz" ||
+            clean == "give a quiz" ||
+            clean == "give quiz" ||
+            clean == "give timed quiz" ||
+            Regex("\\b(?:take|start|give|begin|launch|open|play|do)\\s+(?:me\\s+)?(?:(?:a|the|some|10\\s+question|quick|timed)\\s+)*(?:quiz|mcq|practice\\s+test)\\b").containsMatchIn(clean) ||
+            Regex("\\b(?:quiz|test)\\s+me\\b").containsMatchIn(clean) ||
+            Regex("\\btimed\\s+(?:quiz|mcq|practice\\s+test)\\b").containsMatchIn(clean) ||
+            Regex("\\b(?:quiz|mcq|practice\\s+test)\\s+(?:on|in|for|about)\\s+[a-z0-9]+\\b").containsMatchIn(clean) ||
+            Regex("\\b(?:python|sql|ai|aptitude|dsa|java|os|cn|android|mixed)\\s+(?:timed\\s+)?(?:quiz|test|mcq)\\b").containsMatchIn(clean) ||
+            Regex("\\b(?:ask|give)\\s+me\\s+10\\b").containsMatchIn(clean)
     }
 
     private fun isQuizCancellation(lower: String): Boolean {
@@ -1284,17 +1383,17 @@ class AiTutorViewModel(
         )
 
         val lastBotMsg = _uiState.value.messages.lastOrNull { !it.isUser }
-        val followsQuizPrompt = lastBotMsg?.isQuizLauncherCard == true ||
+        val isNonLauncherConversationalQuery =
+            Regex("\\b(?:what\\s+is|who\\s+is|how\\s+to|why\\s+is|explain|define|scored|got|score\\s+is|marks)\\b").containsMatchIn(lower) ||
+            lower.split(Regex("\\s+")).any { it.length >= 14 && !it.contains("/") && !it.contains(".") }
+        val followsQuizPrompt = !isNonLauncherConversationalQuery && (
+            lastBotMsg?.isQuizLauncherCard == true ||
                 lastBotMsg?.quickActionChips?.isNotEmpty() == true ||
                 lastBotMsg?.actionCommand == "START_QUIZ" ||
                 lastBotMsg?.actionCommand == "QUIZ_LAUNCHER"
+            )
 
-        val hasQuizKeyword = lower.contains("quiz") || lower.contains("test me") ||
-                lower.contains("practice test") || lower.contains("test my") ||
-                lower.contains("take a quiz") || lower.contains("start a quiz") ||
-                lower.contains("start quiz") || lower == "quiz" ||
-                lower.contains("10 questions") || lower.contains("mcq") ||
-                lower.contains("take test") || lower.contains("start test")
+        val hasQuizKeyword = isQuizActionQuery(query)
 
         // 1. Check Negation & Subject Switch (e.g., "I don't want Python quiz, I want Aptitude")
         val parsedNegation = localAiEngine.parseNegationIntent(query)
@@ -1318,7 +1417,8 @@ class AiTutorViewModel(
             // Check if user named any of the 8 canonical subjects
             for ((id, name, keywords) in subjectCatalog) {
                 val hasMatch = keywords.any { kw ->
-                    lower.contains(kw) && (parsedNegation == null || !parsedNegation.negatedSubjectIds.contains(id))
+                    Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(lower) &&
+                        (parsedNegation == null || !parsedNegation.negatedSubjectIds.contains(id))
                 }
                 if (hasMatch) {
                     launchSubjectQuizDirectly(query, id, name, isSwitch = false)
@@ -1652,12 +1752,17 @@ class AiTutorViewModel(
                 try {
                     SynapseDatabase.getInstance().insertQuizRecord(
                         QuizRecordEntity(
+                            userId = currentUserId,
                             subjectId = session.subjectId,
                             chapterId = "chat_quiz_10",
                             score = newScore,
                             totalQuestions = session.questions.size,
                             completedAt = System.currentTimeMillis()
                         )
+                    )
+                    com.siamts.synapse.data.local.UserProgressSyncManager.pushInBackground(
+                        userId = currentUserId,
+                        email = sessionManager?.getUserEmailCached()
                     )
                     for (m in mistakes) {
                         val origQ = session.questions.firstOrNull { it.question.trim().equals(m.question.trim(), ignoreCase = true) }
@@ -1843,7 +1948,7 @@ class AiTutorViewModel(
         if (isAskingOwnName) {
             val activeName = localAiEngine.getEffectiveUserName()
                 .ifBlank { cachedAccountName }
-                .ifBlank { "Kishore" }
+                .ifBlank { "Student" }
             val replyText = "Your name is **$activeName**! 😊 How can I help you with your placement preparation today, $activeName?"
 
             val userMsg = ChatMessage(
@@ -1896,7 +2001,7 @@ class AiTutorViewModel(
                 scope.launch(Dispatchers.IO) {
                     userPreferencesRepository?.setChatPreferredName(newName)
                     userPreferencesRepository?.setPreferredName(newName)
-                    sessionManager?.saveSession(name = newName, email = "student@synapse.ai")
+                    sessionManager?.updateUserName(newName)
                 }
                 _uiState.update { it.copy(headerTag = "PERSONALIZED FOR ${newName.uppercase()}") }
 
@@ -2099,6 +2204,7 @@ class AiTutorViewModel(
                 val taskDao = SynapseDatabase.getLearningTaskDao(context)
                 taskDao.insertTask(
                     LearningTaskEntity(
+                        userId = currentUserId.takeIf { it > 0 } ?: 1,
                         title = "Study Alarm ($formattedTime)",
                         category = "Study Alarm",
                         duration = "15 min",
