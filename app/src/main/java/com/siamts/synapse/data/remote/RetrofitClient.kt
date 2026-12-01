@@ -105,6 +105,9 @@ object RetrofitClient {
             // Normalize URL to always target /Synapse_backend/auth/<endpoint>.php without duplicates,
             // while preserving static uploads/avatars/ file URLs cleanly
             val isMedia = originalUrl.contains("/uploads/") || originalUrl.contains("/upload/")
+            val isMultipart = originalRequest.body is okhttp3.MultipartBody ||
+                originalUrl.contains("upload_profile") ||
+                originalUrl.contains("upload_avatar")
             val cleanedUrl = when {
                 isMedia -> originalUrl
                 originalUrl.contains("/auth/auth/") -> originalUrl.replace("/auth/auth/", "/auth/")
@@ -113,21 +116,30 @@ object RetrofitClient {
                 else -> originalUrl
             }
 
-            val token = runCatching {
-                com.siamts.synapse.data.local.SessionManager.getInstanceOrNull()?.getAuthTokenCached()
-            }.getOrNull()
+            val sm = runCatching { com.siamts.synapse.data.local.SessionManager.getInstanceOrNull() }.getOrNull()
+            val token = sm?.getAuthTokenCached()
+            val activeUid = sm?.getUserIdCached() ?: 0
+            val activeEmail = sm?.getUserEmailCached()
 
             val requestBuilder = originalRequest.newBuilder()
                 .url(cleanedUrl)
                 .header("ngrok-skip-browser-warning", "true")
                 .header("User-Agent", "Synapse-AI-Android/1.0")
 
-            if (!isMedia) {
+            if (!isMedia && !isMultipart) {
                 requestBuilder
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json")
+            } else if (isMultipart) {
+                requestBuilder.header("Accept", "application/json")
             }
 
+            if (activeUid > 0) {
+                requestBuilder.header("X-User-Id", activeUid.toString())
+            }
+            if (!activeEmail.isNullOrBlank()) {
+                requestBuilder.header("X-User-Email", activeEmail)
+            }
             if (!token.isNullOrBlank()) {
                 requestBuilder.header("Authorization", "Bearer $token")
             }
@@ -155,10 +167,21 @@ object RetrofitClient {
         OkHttpClient.Builder()
             .addInterceptor(headerInterceptor)
             .addInterceptor(loggingInterceptor)
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    private val aiTutorOkHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .addInterceptor(headerInterceptor)
+            .addInterceptor(loggingInterceptor)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
             .build()
     }
 
@@ -296,9 +319,17 @@ object RetrofitClient {
         }
     }
 
+    private fun buildAiTutorRetrofit(baseUrl: String): Retrofit {
+        return Retrofit.Builder()
+            .baseUrl(baseUrl)
+            .client(aiTutorOkHttpClient)
+            .addConverterFactory(GsonConverterFactory.create())
+            .build()
+    }
+
     private fun getOrCreateAiTutorApi(): AiTutorApi {
         return aiTutorApiInstance ?: synchronized(this) {
-            aiTutorApiInstance ?: buildRetrofit(currentBaseUrl).create(AiTutorApi::class.java).also {
+            aiTutorApiInstance ?: buildAiTutorRetrofit(currentBaseUrl).create(AiTutorApi::class.java).also {
                 aiTutorApiInstance = it
             }
         }
@@ -378,7 +409,7 @@ object RetrofitClient {
                 notesApiInstance = buildRetrofit(formatted).create(NotesApi::class.java)
                 lessonApiInstance = buildRetrofit(formatted).create(LessonApi::class.java)
                 flashcardsApiInstance = buildRetrofit(formatted).create(FlashcardsApi::class.java)
-                aiTutorApiInstance = buildRetrofit(formatted).create(AiTutorApi::class.java)
+                aiTutorApiInstance = buildAiTutorRetrofit(formatted).create(AiTutorApi::class.java)
                 achievementsApiInstance = buildRetrofit(formatted).create(AchievementsApi::class.java)
                 notificationsApiInstance = buildRetrofit(formatted).create(NotificationsApi::class.java)
                 subjectsApiInstance = buildRetrofit(formatted).create(SubjectsApi::class.java)
@@ -399,10 +430,16 @@ object RetrofitClient {
     fun formatPhotoUrl(rawUrl: String?): String? {
         if (rawUrl.isNullOrBlank()) return null
         val trimmed = rawUrl.trim()
+        if (trimmed.startsWith("file:", ignoreCase = true)) {
+            val localPath = runCatching { java.net.URI(trimmed).path }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: trimmed.removePrefix("file://").removePrefix("file:")
+            val normalizedPath = "/" + localPath.trimStart('/')
+            return "file://$normalizedPath"
+        }
         if (trimmed.startsWith("data:image", ignoreCase = true) ||
             trimmed.startsWith("base64,", ignoreCase = true) ||
             trimmed.startsWith("content://") ||
-            trimmed.startsWith("file://") ||
             trimmed.startsWith("/") ||
             (trimmed.length > 300 && !trimmed.contains("/") && !trimmed.contains(" ") && !trimmed.contains("."))
         ) {
@@ -431,6 +468,10 @@ object RetrofitClient {
                         path.trimStart('/')
                     }
                     "$rootBackendUrl/$uploadPath"
+                } else if (currentUri.scheme.equals("https", ignoreCase = true) &&
+                    parsedUri.scheme.equals("http", ignoreCase = true)
+                ) {
+                    "https://" + trimmed.substringAfter("://")
                 } else {
                     trimmed
                 }
@@ -479,8 +520,11 @@ object RetrofitClient {
         val formatted = formatPhotoUrl(trimmed) ?: return null
         return if (formatted.startsWith("/") && !formatted.startsWith("//")) {
             java.io.File(formatted)
-        } else if (formatted.startsWith("file://")) {
-            java.io.File(formatted.removePrefix("file://"))
+        } else if (formatted.startsWith("file:", ignoreCase = true)) {
+            val localPath = runCatching { java.net.URI(formatted).path }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: ("/" + formatted.removePrefix("file://").removePrefix("file:").trimStart('/'))
+            java.io.File(localPath)
         } else {
             formatted
         }
