@@ -267,20 +267,13 @@ class ChapterLessonViewModel(
             val chapIndex = TrackMapping.chapterIndex(cid, normTrack)
             val canonLessonId = TrackMapping.canonicalLessonNumericId(normTrack, chapIndex).toString()
 
-            // 1. Mark in Room DB / LessonProgressDao
+            // 1. Mark in Room DB / LessonProgressDao strictly for this userId
             try {
                 SynapseDatabase.getLessonProgressDao().markConceptDone(
                     userId = userId.toString(),
                     trackId = normTrack,
                     chapterIndex = chapIndex
                 )
-                if (userId != 1) {
-                    SynapseDatabase.getLessonProgressDao().markConceptDone(
-                        userId = "1",
-                        trackId = normTrack,
-                        chapterIndex = chapIndex
-                    )
-                }
             } catch (_: Throwable) {}
 
             // 2. Automatically log Focused Study session for Progress & Analytics
@@ -292,7 +285,7 @@ class ChapterLessonViewModel(
                 )
             } catch (_: Throwable) {}
 
-            // 3. Asynchronously sync to backend
+            // 3. Asynchronously sync to backend (single chapter + full progress push)
             try {
                 SynapseDatabase.syncProgressToRemote(
                     trackId = normTrack,
@@ -302,6 +295,7 @@ class ChapterLessonViewModel(
                     quizDone = _uiState.value.quizDone,
                     userId = userId
                 )
+                com.siamts.synapse.data.local.UserProgressSyncManager.pushInBackground(userId, user?.email)
             } catch (_: Throwable) {}
 
             _uiState.update {
@@ -373,6 +367,12 @@ class ChapterLessonViewModel(
             val userId = user?.id ?: 1
             try {
                 SynapseDatabase.getLessonProgressDao().resetTrackProgress(normTrack, userId.toString())
+                SynapseDatabase.syncProgressToRemote(
+                    trackId = normTrack,
+                    lessonId = "",
+                    reset = true,
+                    userId = userId
+                )
             } catch (_: Throwable) {}
             _uiState.update { it.copy(isCompleted = false, conceptDone = false, quizDone = false) }
         }
