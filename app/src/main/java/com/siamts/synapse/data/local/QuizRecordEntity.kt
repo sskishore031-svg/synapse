@@ -5,6 +5,7 @@ package com.siamts.synapse.data.local
  */
 data class QuizRecordEntity(
     val id: Long = 0,
+    val userId: Int = 1,
     val subjectId: String = "",
     val chapterId: String = "",
     val score: Int = 0,
