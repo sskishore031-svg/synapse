@@ -267,6 +267,7 @@ class NotesRepositoryImpl(
                 category = category
             )
             api.createNote(userId = userId, email = email, request = request)
+            com.siamts.synapse.data.local.UserProgressSyncManager.pushInBackground(targetUserId, email)
         } catch (_: Exception) {
             // Ignored when offline
         }
