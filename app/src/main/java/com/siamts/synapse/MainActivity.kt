@@ -1554,6 +1554,7 @@ class MainActivity : ComponentActivity() {
                                     initialPhone = profileUiState.userPhone,
                                     initialBio = profileUiState.userBio,
                                     initialPhotoUri = profileUiState.profilePhotoUri,
+                                    userId = profileUiState.userId,
                                     isSaving = profileUiState.isUpdating,
                                     errorMessage = profileUiState.errorMessage,
                                     onBackClick = {
