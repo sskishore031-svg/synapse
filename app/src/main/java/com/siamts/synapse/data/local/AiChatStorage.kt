@@ -43,7 +43,7 @@ class AiChatStorage(private val context: Context) {
     suspend fun saveSession(session: ChatSessionEntity, messages: List<ChatMessage>) {
         try {
             chatDao.insertOrUpdateSession(session)
-            val entities = messages.map { ChatMessageEntity.fromChatMessage(session.sessionId, it) }
+            val entities = messages.map { ChatMessageEntity.fromChatMessage(session.sessionId, it, session.userId) }
             chatDao.saveMessages(session.sessionId, entities)
             saveMessages(session.userId, messages)
         } catch (_: Exception) {}
