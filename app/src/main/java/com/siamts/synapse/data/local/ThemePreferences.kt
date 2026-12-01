@@ -46,11 +46,23 @@ class ThemePreferences private constructor(context: Context) {
         }
     }
 
+    private fun activeUserId(): Int {
+        return try {
+            val id = SessionManager.getInstanceOrNull()?.getUserIdCached() ?: 0
+            if (id > 0) id else 0
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    private fun spThemeKey(uid: Int) = if (uid > 0) "${SP_KEY_THEME_MODE}_$uid" else SP_KEY_THEME_MODE
+    private fun dsThemeKey(uid: Int) = if (uid > 0) stringPreferencesKey("theme_mode_key_$uid") else KEY_THEME_MODE
+
     /**
      * Synchronously returns cached theme mode to prevent cold-start UI flicker.
      */
     fun getCachedThemeMode(): ThemeMode {
-        val cachedValue = sharedPrefs.getString(SP_KEY_THEME_MODE, ThemeMode.DARK.value)
+        val cachedValue = sharedPrefs.getString(spThemeKey(activeUserId()), ThemeMode.DARK.value)
         return ThemeMode.fromValue(cachedValue)
     }
 
@@ -66,11 +78,12 @@ class ThemePreferences private constructor(context: Context) {
             }
         }
         .map { preferences ->
-            val stored = preferences[KEY_THEME_MODE]
+            val uid = activeUserId()
+            val stored = preferences[dsThemeKey(uid)]
             if (stored != null) {
                 ThemeMode.fromValue(stored)
             } else {
-                getCachedThemeMode()
+                ThemeMode.fromValue(sharedPrefs.getString(spThemeKey(uid), ThemeMode.DARK.value))
             }
         }
 
@@ -84,15 +97,16 @@ class ThemePreferences private constructor(context: Context) {
     )
 
     /**
-     * Persists new theme selection to both fast-cache SharedPreferences and DataStore.
+     * Persists new theme selection to both fast-cache SharedPreferences and DataStore (per userId).
      */
     suspend fun setThemeMode(mode: ThemeMode) {
+        val uid = activeUserId()
         // Fast synchronous cache for instant cold start
-        sharedPrefs.edit().putString(SP_KEY_THEME_MODE, mode.value).apply()
+        sharedPrefs.edit().putString(spThemeKey(uid), mode.value).apply()
 
         // Persistent Jetpack DataStore
         dataStore.edit { preferences ->
-            preferences[KEY_THEME_MODE] = mode.value
+            preferences[dsThemeKey(uid)] = mode.value
         }
     }
 }
