@@ -72,6 +72,16 @@ class LocalAIEngineTest {
         val gnResponse = engine.generateResponse("good night")
         assertTrue(gnResponse.isGreeting)
         assertEquals("Good night! Rest well and keep learning tomorrow.", gnResponse.paragraph1)
+
+        val extendedGreetings = listOf("hii", "hiii", "heyy", "helloo", "yo", "sup", "bro", "thala")
+        for (query in extendedGreetings) {
+            val response = engine.generateResponse(query)
+            assertTrue("Query '$query' should be detected as greeting", response.isGreeting)
+            assertFalse("Query '$query' must not return unmatched error", response.paragraph1.contains("couldn't match"))
+        }
+
+        val tiredResponse = engine.generateResponse("i am tired")
+        assertTrue(tiredResponse.paragraph1.contains("tired", ignoreCase = true))
     }
 
     @Test
@@ -649,13 +659,13 @@ class LocalAIEngineTest {
     fun testDirectQuestionIntent_trackOverviews() {
         val sqlOverview = engine.generateResponse("what is sql")
         assertTrue("Should explain SQL declarative nature", sqlOverview.paragraph1.contains("Structured Query Language") && sqlOverview.paragraph1.contains("declarative"))
-        assertTrue("Should list SQL placement topics", sqlOverview.paragraph2.contains("Joins") && sqlOverview.paragraph2.contains("ACID"))
-        assertEquals("SQL & Database Management", sqlOverview.matchedSubject)
+        assertTrue("Should show small SQL example instead of chapter list", sqlOverview.paragraph2.contains("SELECT") && sqlOverview.paragraph2.contains("FROM"))
+        assertNull("What is SQL must not dump chapter card", sqlOverview.matchedChapter)
 
         val pyOverview = engine.generateResponse("what is python")
         assertTrue("Should explain Python high-level interpreted nature", pyOverview.paragraph1.contains("high-level") && pyOverview.paragraph1.contains("interpreted"))
-        assertTrue("Should list Python placement topics", pyOverview.paragraph2.contains("Memory Model") && pyOverview.paragraph2.contains("GIL"))
-        assertEquals("Python & Coding Logic", pyOverview.matchedSubject)
+        assertTrue("Should show small Python example", pyOverview.paragraph2.contains("print("))
+        assertNull("What is Python must not dump chapter card", pyOverview.matchedChapter)
 
         val aiOverview = engine.generateResponse("what is ai")
         assertTrue("Should explain AI cognition and hierarchy", aiOverview.paragraph1.contains("Artificial Intelligence") && aiOverview.paragraph2.contains("Machine Learning"))
@@ -1028,7 +1038,190 @@ class LocalAIEngineTest {
         val resp = engine.generateResponse("explain database normalization 1nf 2nf 3nf bcnf")
         assertTrue(resp.paragraph1.contains("Concept & Definition"))
         assertTrue(resp.paragraph2.contains("Core Principle & Formula"))
-        assertFalse("Paragraph1 must not repeat paragraph2 key points", resp.paragraph1.contains("• **1NF:**"))
-        assertTrue("Paragraph2 must contain key points", resp.paragraph2.contains("• **1NF:**"))
+        assertFalse("Paragraph1 must not repeat paragraph2 key points", resp.paragraph1.contains("• **1NF"))
+        assertTrue("Paragraph2 must contain key points", resp.paragraph2.contains("• **1NF"))
+    }
+
+    @Test
+    fun testCProgrammingIntro_handlesTyposAndIncludesSampleProgram() {
+        val queries = listOf(
+            "what i c progamming",
+            "what is c programming",
+            "c programming",
+            "explain c language"
+        )
+        for (q in queries) {
+            engine.resetContext()
+            val resp = engine.generateResponse(q)
+            val fullText = "${resp.paragraph1}\n${resp.paragraph2}"
+            assertTrue("Query '$q' must return C programming definition: got $fullText", resp.paragraph1.contains("procedural programming language"))
+            assertTrue("Query '$q' must include sample C program: got $fullText", resp.paragraph2.contains("#include <stdio.h>"))
+            assertTrue("Query '$q' must include printf: got $fullText", resp.paragraph2.contains("printf("))
+            assertFalse("Query '$q' must never introduce itself as SYNAPSE AI companion: got $fullText", fullText.contains("SYNAPSE AI Placement & Career Companion"))
+            assertNull(resp.matchedChapter)
+        }
+    }
+
+    @Test
+    fun testUniversalWhatIs_allLanguagesAndConcepts_definitionPlusSmallExampleOnly() {
+        val cases = listOf(
+            "what is java" to "public class Main",
+            "what is python" to "print(\"Hello, World!\")",
+            "what is kotlin" to "fun main()",
+            "what is c++" to "#include <iostream>",
+            "what is c#" to "Console.WriteLine",
+            "what is javascript" to "console.log",
+            "what is typescript" to "function add(",
+            "what is dart" to "void main()",
+            "what is go" to "package main",
+            "what is rust" to "fn main()",
+            "what is swift" to "print(",
+            "what is php" to "<?php",
+            "what is sql" to "SELECT",
+            "what is html/css" to "<style>",
+            "what is react" to "function Welcome",
+            "what is recursion" to "def factorial",
+            "what is api" to "GET /Synapse_backend",
+            "what is data" to "scores = [88, 92, 95]",
+            "what is database" to "CREATE TABLE students",
+            "what is algorithm" to "def find_max",
+            "what is variable" to "score = 90",
+            "what is array" to "marks = [75, 88, 92, 96]",
+            "what is string" to "Hello SYNAPSE",
+            "what is function" to "def square(",
+            "what is loop" to "for i in range",
+            "what is class" to "class Car",
+            "what is object" to "new Car()",
+            "what is cloud" to "AWS EC2",
+            "what is server" to "Apache/PHP",
+            "what is network" to "DNS",
+            "what is operating system" to "OS",
+            "what is compiler" to "gcc hello.c"
+        )
+        for ((query, expectedCodeSnippet) in cases) {
+            engine.resetContext()
+            val resp = engine.generateResponse(query)
+            val fullText = "${resp.paragraph1}\n${resp.paragraph2}"
+            assertTrue("Query '$query' must return crisp definition, got: ${resp.paragraph1}", resp.paragraph1.isNotBlank())
+            assertTrue("Query '$query' must contain code snippet '$expectedCodeSnippet', got: ${resp.paragraph2}", resp.paragraph2.contains(expectedCodeSnippet))
+            assertFalse("Query '$query' must never return greeting fallback", fullText.contains("I'm right here"))
+            assertFalse("Query '$query' must not contain boilerplate", fullText.contains("important programming and computer science concept"))
+            assertFalse("Query '$query' must not dump curriculum boilerplate", fullText.contains("Real-Life Analogy") || fullText.contains("Placement Interview Tip"))
+            assertNull("Query '$query' must not set chapter card", resp.matchedChapter)
+        }
+
+        // Vague "what is anything" must prompt for a specific topic, never say "Hello!"
+        engine.resetContext()
+        val vague = engine.generateResponse("what is anything")
+        assertTrue(vague.paragraph1.contains("Name any topic, programming language, or concept"))
+        assertFalse(vague.paragraph1.contains("Hello!"))
+    }
+
+    @Test
+    fun goFromScratchAfterCProgrammingAndAnySubjectDoNotHitWrongFallback() {
+        engine.resetContext()
+        val first = engine.generateResponse("C programming")
+        assertTrue(first.paragraph1.contains("C", ignoreCase = true))
+
+        val followUp = engine.generateResponse("start form scratch")
+        val followText = "${followUp.paragraph1}\n${followUp.paragraph2}"
+        assertFalse("Must never match Google XYZ Formula", followText.contains("Google XYZ"))
+        assertFalse("Must never show saved-note boilerplate", followText.contains("specific offline note"))
+        assertTrue("Must teach Step 1 of C Programming", followText.contains("printf") || followText.contains("#include <stdio.h>"))
+
+        val step2 = engine.generateResponse("step 2")
+        val step2Text = "${step2.paragraph1}\n${step2.paragraph2}"
+        assertTrue("Step 2 must teach C conditionals/scanf", step2Text.contains("Step 2 of C Programming") && step2Text.contains("scanf"))
+
+        val step3 = engine.generateResponse("step 3")
+        val step3Text = "${step3.paragraph1}\n${step3.paragraph2}"
+        assertTrue("Step 3 must teach C loops/functions", step3Text.contains("Step 3 of C Programming") && step3Text.contains("for"))
+
+        val anySub = engine.generateResponse("Any subject?")
+        assertFalse("Must never return greeting fallback", anySub.paragraph1.contains("right here with you", ignoreCase = true))
+        assertTrue("Must confirm C, Python, Java, Kotlin, SQL, DSA, AI, Aptitude & custom subjects",
+            anySub.paragraph1.contains("Learn tab") && anySub.paragraph1.contains("Python"))
+
+        val randomSub = engine.generateResponse("explain a random subjects")
+        assertFalse("Must never output saved-note boilerplate", randomSub.paragraph1.contains("specific offline note"))
+        assertTrue("Random subject must return Step 1 lesson with code", randomSub.paragraph1.contains("Step 1 of") && randomSub.paragraph2.contains("```"))
+
+        engine.resetContext()
+        val startC = engine.generateResponse("start c programming")
+        assertTrue("start c programming must teach C Step 1", startC.paragraph1.contains("Step 1 of C Programming"))
+
+        val howToApp = engine.generateResponse("how to develop a app")
+        assertFalse("how to develop a app must NOT route to Step 1 of Kotlin", howToApp.paragraph1.contains("Step 1 of Kotlin"))
+        assertTrue("must give 5-step app roadmap", howToApp.paragraph1.contains("5-Step Roadmap") && howToApp.paragraph1.contains("Jetpack Compose"))
+        assertTrue("must include starter Compose snippet", howToApp.paragraph2.contains("@Composable"))
+        assertFalse("paragraph1 and paragraph2 must not duplicate code snippet", howToApp.paragraph1.contains(howToApp.paragraph2))
+
+        val howToWeb = engine.generateResponse("how to build a website")
+        assertTrue(howToWeb.paragraph1.contains("Website") && howToWeb.paragraph2.contains("<html>"))
+
+        val howToCoding = engine.generateResponse("how to learn coding")
+        assertTrue(howToCoding.paragraph1.contains("Learn Coding") && howToCoding.paragraph2.contains("def is_even"))
+
+        val howToPlacements = engine.generateResponse("how to prepare for placements")
+        assertTrue(howToPlacements.paragraph1.contains("Placements") && howToPlacements.paragraph2.contains("SELECT MAX"))
+
+        engine.resetContext()
+        val interesting = engine.generateResponse("tell me some interesting concept to reqd")
+        assertFalse("Must never return greeting fallback", interesting.paragraph1.contains("right here with you", ignoreCase = true))
+        assertTrue("Must explain an interesting CS concept with code", interesting.paragraph1.isNotBlank() && interesting.paragraph2.contains("```"))
+
+        val reAsk = engine.generateResponse("I asked you")
+        assertFalse("Must never return greeting fallback on re-ask", reAsk.paragraph1.contains("right here with you", ignoreCase = true))
+        assertTrue("Must re-answer with a real concept + code", reAsk.paragraph1.isNotBlank() && reAsk.paragraph2.contains("```"))
+
+        engine.resetContext()
+        val scoreShare = engine.generateResponse("i scored 48/100 in quiz")
+        assertFalse("Must never show quiz launcher for score", scoreShare.paragraph1.contains("Which quiz would you like"))
+        assertTrue("Must encourage & mention Mistake Vault", scoreShare.paragraph1.contains("48/100") && scoreShare.paragraph1.contains("Mistake Vault"))
+
+        val whatIsQuiz = engine.generateResponse("what is quiz")
+        assertFalse("Must never show quiz launcher for what is quiz", whatIsQuiz.paragraph1.contains("Which quiz would you like"))
+        assertTrue("Must define a quiz", whatIsQuiz.paragraph1.contains("Quiz", ignoreCase = true) && whatIsQuiz.paragraph2.contains("Mistake Vault"))
+
+        val mash = engine.generateResponse("hsjsjssjwkwnquizwhwhwjeje")
+        assertTrue("Gibberish must ask to rephrase", mash.paragraph1.contains("rephrase your question"))
+
+        val mathEqWrong = engine.generateResponse("500+200=300?")
+        assertTrue("Must compute 500 + 200 = 700", mathEqWrong.paragraph1.contains("700"))
+        assertTrue("Must mark 300 as incorrect", mathEqWrong.paragraph1.contains("incorrect", ignoreCase = true))
+        assertFalse("Must never dump HTTPS/TLS or random CS concept", mathEqWrong.paragraph1.contains("HTTPS"))
+
+        val mathMul = engine.generateResponse("25 * 4")
+        assertTrue("25 * 4 = 100", mathMul.paragraph1.contains("100"))
+
+        val mathParens = engine.generateResponse("(100 - 40) / 3")
+        assertTrue("(100 - 40) / 3 = 20", mathParens.paragraph1.contains("20"))
+
+        val mathPct = engine.generateResponse("15% of 200")
+        assertTrue("15% of 200 = 30", mathPct.paragraph1.contains("30"))
+
+        val math200x10 = engine.generateResponse("200×10")
+        assertTrue("200 × 10 = 2000", math200x10.paragraph1.contains("2000"))
+        val explainMath = engine.generateResponse("explain")
+        assertTrue("explain after 200×10 must explain shifting digits", explainMath.paragraph1.contains("2000") && explainMath.paragraph1.contains("shifts"))
+
+        val stmtTypes = engine.generateResponse("explain types of statements")
+        assertTrue("must cover Declaration, Conditional, Looping, and DDL/DML", stmtTypes.paragraph1.contains("Declaration") && stmtTypes.paragraph1.contains("DDL"))
+
+        val dbmsResp = engine.generateResponse("what is dbms")
+        assertTrue("must define DBMS", dbmsResp.paragraph1.contains("Database Management System"))
+
+        val dontTalk = engine.generateResponse("don't talk to me")
+        assertTrue("must apologize gently & give space", dontTalk.paragraph1.contains("sorry", ignoreCase = true) && dontTalk.paragraph1.contains("space", ignoreCase = true))
+
+        val pesadha = engine.generateResponse("pesadha")
+        assertTrue("must mirror Tanglish empathetically", pesadha.paragraph1.contains("Seri") && pesadha.paragraph1.contains("neenga"))
+
+        val sadResp = engine.generateResponse("i am sad")
+        assertTrue("must respond with warmth", sadResp.paragraph1.contains("sorry", ignoreCase = true) && sadResp.paragraph1.contains("breather", ignoreCase = true))
+
+        val purpose = engine.generateResponse("what is the purpose of this app")
+        assertFalse("must never say don't have exact answer", purpose.paragraph1.contains("don't have the exact answer"))
+        assertTrue("must explain SYNAPSE AI features", purpose.paragraph1.contains("SYNAPSE AI") && purpose.paragraph1.contains("Mistake Vault"))
     }
 }
