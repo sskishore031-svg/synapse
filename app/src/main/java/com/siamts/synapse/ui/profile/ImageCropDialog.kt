@@ -4,10 +4,13 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Color as AndroidColor
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.media.ExifInterface
 import android.net.Uri
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -249,8 +252,9 @@ fun ImageCropDialog(
                             Image(
                                 bitmap = bitmap.asImageBitmap(),
                                 contentDescription = "Crop Target",
+                                contentScale = ContentScale.None,
                                 modifier = Modifier
-                                    .size(
+                                    .requiredSize(
                                         width = with(density) { bitmap.width.toDp() },
                                         height = with(density) { bitmap.height.toDp() }
                                     )
@@ -379,7 +383,7 @@ fun ImageCropDialog(
 
                                         withContext(Dispatchers.Main) {
                                             isSaving = false
-                                            onCropSuccess(croppedFile.toURI().toString())
+                                            onCropSuccess(Uri.fromFile(croppedFile).toString())
                                         }
                                     } catch (e: Exception) {
                                         withContext(Dispatchers.Main) {
@@ -423,6 +427,7 @@ private fun renderCroppedBitmap(
 ): Bitmap {
     val output = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(output)
+    canvas.drawColor(AndroidColor.BLACK)
 
     val outputScale = targetSize.toFloat() / viewportPx
     val matrix = Matrix()
