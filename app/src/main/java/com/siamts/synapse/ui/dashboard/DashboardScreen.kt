@@ -22,12 +22,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +53,8 @@ import coil.compose.AsyncImage
 import com.siamts.synapse.data.local.SynapseDatabase
 import com.siamts.synapse.data.remote.RetrofitClient
 import com.siamts.synapse.ui.components.NotificationCenterSheet
+import com.siamts.synapse.ui.components.ObserveResumeSync
+import com.siamts.synapse.ui.components.UserAvatarCircle
 import com.siamts.synapse.ui.home.QuizScoreBottomSheet
 import com.siamts.synapse.ui.home.StudyStreakBottomSheet
 import com.siamts.synapse.ui.home.TopicsDoneBottomSheet
@@ -102,8 +106,11 @@ fun DashboardScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var showNotificationSheet by remember { mutableStateOf(false) }
 
+    ObserveResumeSync { viewModel.syncFromServer() }
+
     DashboardContent(
         uiState = uiState,
+        onRefresh = { viewModel.syncFromServer(isPullToRefresh = true) },
         onAiChatQuerySubmit = onAiChatQuerySubmit,
         onToggleTheme = onToggleTheme,
         onTabSelect = { tabIndex ->
@@ -183,6 +190,7 @@ fun DashboardScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DashboardContent(
     uiState: DashboardUiState,
@@ -190,6 +198,7 @@ fun DashboardContent(
     onPlanItemClick: (String) -> Unit,
     onAskAiClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onRefresh: () -> Unit = {},
     onAiChatQuerySubmit: ((String) -> Unit)? = null,
     onBrainMapClick: (() -> Unit)? = null,
     onNotificationClick: (() -> Unit)? = null,
@@ -255,7 +264,7 @@ fun DashboardContent(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Hello, ${uiState.userName.ifBlank { "Kishore" }} 👋",
+                            text = "Hello, ${uiState.userName.ifBlank { "Student" }} 👋",
                             color = headerTextColor,
                             fontSize = 22.sp,
                             fontWeight = FontWeight.Bold,
@@ -310,36 +319,25 @@ fun DashboardContent(
                             }
                         }
 
-                        // Top Right Corner Profile Icon (Photo or K Avatar)
-                        val photoModel = RetrofitClient.resolveImageModel(uiState.profilePhotoUri)
-                        if (photoModel != null) {
-                            AsyncImage(
-                                model = photoModel,
-                                contentDescription = "Profile Photo",
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .border(1.5.dp, SunsetOrange, CircleShape)
-                                    .clickable { onProfileClick?.invoke() },
-                                contentScale = ContentScale.Crop
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .background(SunsetOrange.copy(alpha = 0.2f), CircleShape)
-                                    .border(1.dp, SurfaceBorder, CircleShape)
-                                    .clickable { onProfileClick?.invoke() },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = uiState.userName.trim().firstOrNull()?.uppercase() ?: "K",
-                                    color = SunsetOrange,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold,
+                        // Top Right Corner Profile Icon (Photo or Initials Avatar)
+                        UserAvatarCircle(
+                            photoUri = uiState.profilePhotoUri,
+                            initials = uiState.userName.trim().firstOrNull()?.uppercase() ?: "K",
+                            contentDescription = "Profile Photo",
+                            initialsColor = SunsetOrange,
+                            initialsFontSize = 14.sp,
+                            initialsFontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(SunsetOrange.copy(alpha = 0.2f), CircleShape)
+                                .border(
+                                    width = if (!uiState.profilePhotoUri.isNullOrBlank()) 1.5.dp else 1.dp,
+                                    color = if (!uiState.profilePhotoUri.isNullOrBlank()) SunsetOrange else SurfaceBorder,
+                                    shape = CircleShape
                                 )
-                            }
-                        }
+                                .clickable { onProfileClick?.invoke() }
+                        )
                     }
                 }
 
@@ -389,12 +387,18 @@ fun DashboardContent(
             }
 
             // Content Container (Design 4 Transparent on Warm Dark Background)
-            Box(
+            PullToRefreshBox(
+                isRefreshing = uiState.isRefreshing,
+                onRefresh = onRefresh,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .background(color = Color.Transparent)
             ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(color = Color.Transparent)
+                ) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -798,6 +802,7 @@ fun DashboardContent(
                         }
                     }
                 }
+            }
             }
 
 
