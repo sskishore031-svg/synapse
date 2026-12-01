@@ -30,20 +30,30 @@ data class AiTutorRequest(
 
 data class AiTutorResponse(
     @SerializedName("status")
-    val status: String,
+    val status: String = "",
+    @SerializedName("reply")
+    val reply: String? = null,
     @SerializedName("data")
     val data: AiTutorDataDto? = null
 )
 
 data class AiTutorDataDto(
     @SerializedName("question")
-    val question: String,
+    val question: String = "",
+    @SerializedName("reply")
+    val reply: String? = null,
     @SerializedName("paragraph1")
-    val paragraph1: String,
+    val paragraph1: String = "",
     @SerializedName("paragraph2")
-    val paragraph2: String,
+    val paragraph2: String = "",
     @SerializedName("answer")
-    val answer: String,
+    val answer: String = "",
+    @SerializedName("matched_subject")
+    val matchedSubject: String? = null,
+    @SerializedName("matched_chapter")
+    val matchedChapter: String? = null,
+    @SerializedName("matched_topic")
+    val matchedTopic: String? = null,
     @SerializedName("tutor_name")
     val tutorName: String = "FRIDAY AI",
     @SerializedName("created_at")
