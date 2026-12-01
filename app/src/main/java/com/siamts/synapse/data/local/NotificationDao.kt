@@ -8,6 +8,7 @@ import java.util.UUID
  */
 data class NotificationEntity(
     val id: String = UUID.randomUUID().toString(),
+    val userId: Int = 1,
     val title: String,
     val body: String,
     val timestamp: Long = System.currentTimeMillis(),
