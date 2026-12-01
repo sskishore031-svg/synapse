@@ -31,11 +31,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,6 +60,7 @@ import com.siamts.synapse.ui.theme.SurfaceBorder
 import com.siamts.synapse.ui.theme.SurfacePanel
 import com.siamts.synapse.ui.theme.SurfacePanelElevated
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.siamts.synapse.ui.components.ObserveResumeSync
 import com.siamts.synapse.ui.theme.BlueAccent
 import com.siamts.synapse.ui.theme.CyanGlow
 import com.siamts.synapse.ui.theme.DarkBackgroundBottom
@@ -78,8 +81,11 @@ fun SubjectSelectionScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
+    ObserveResumeSync { viewModel.syncFromServer() }
+
     SubjectSelectionContent(
         uiState = uiState,
+        onRefresh = { viewModel.syncFromServer(isPullToRefresh = true) },
         onSearchChange = { viewModel.onSearchQueryChanged(it) },
         onClassSelect = { viewModel.onClassSelected(it) },
         onSubjectClick = { subjectId ->
@@ -101,6 +107,7 @@ fun SubjectSelectionScreen(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SubjectSelectionContent(
     uiState: SubjectSelectionUiState,
@@ -114,6 +121,7 @@ fun SubjectSelectionContent(
     onTabSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
     onRestartSubject: ((String) -> Unit)? = null,
+    onRefresh: () -> Unit = {},
 ) {
     val isSearching = uiState.searchQuery.isNotBlank()
     val isDark = LocalThemeIsDark.current
@@ -177,11 +185,17 @@ fun SubjectSelectionContent(
             }
 
             // Sheet Container (Transparent in Dark Mode)
-            Box(
+            PullToRefreshBox(
+                isRefreshing = uiState.isRefreshing,
+                onRefresh = onRefresh,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .background(
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
                         color = if (isDark) Color.Transparent else Color(0xFFF8FAFC),
                         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
                     )
@@ -650,6 +664,7 @@ fun SubjectSelectionContent(
             }
 
 
+        }
         }
     }
 
