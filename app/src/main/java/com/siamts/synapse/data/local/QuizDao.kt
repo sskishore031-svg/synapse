@@ -8,6 +8,7 @@ import com.siamts.synapse.data.model.QuizQuestionDto
  */
 data class MistakeQuestionEntity(
     val id: Long = 0,
+    val userId: Int = 1,
     val subjectId: String,
     val chapterId: String = "1",
     val questionText: String,
