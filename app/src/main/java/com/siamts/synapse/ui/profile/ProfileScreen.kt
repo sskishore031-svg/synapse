@@ -55,6 +55,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.siamts.synapse.SynapseApplication
 import com.siamts.synapse.data.remote.RetrofitClient
+import com.siamts.synapse.ui.components.UserAvatarCircle
 import com.siamts.synapse.ui.theme.AmberGold
 import com.siamts.synapse.ui.theme.DarkBackgroundBottom
 import com.siamts.synapse.ui.theme.DarkBackgroundTop
@@ -170,7 +171,7 @@ fun ProfileContent(
     if (selectedPhotoForCrop != null) {
         ImageCropDialog(
             imageUri = selectedPhotoForCrop!!,
-            userId = uiState.userId,
+            userId = uiState.userId.takeIf { it > 0 } ?: 1,
             onCropSuccess = { croppedUri ->
                 selectedPhotoForCrop = null
                 onUploadProfilePhoto?.invoke(croppedUri)
@@ -341,41 +342,29 @@ fun ProfileContent(
                                             .weight(1f)
                                             .padding(end = 8.dp)
                                     ) {
-                                        Box(
+                                        val initials = uiState.userInitials.ifBlank {
+                                            val parts = uiState.userName.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                                            when {
+                                                parts.size >= 2 -> "${parts.first().first()}${parts.last().first()}".uppercase()
+                                                parts.isNotEmpty() -> parts.first().take(2).uppercase()
+                                                else -> "K"
+                                            }
+                                        }
+                                        UserAvatarCircle(
+                                            photoUri = uiState.profilePhotoUri,
+                                            initials = initials,
+                                            userId = uiState.userId,
+                                            contentDescription = "Profile Photo",
+                                            initialsColor = SunsetOrange,
+                                            initialsFontSize = 18.sp,
+                                            initialsFontWeight = FontWeight.Bold,
                                             modifier = Modifier
                                                 .size(54.dp)
                                                 .clip(CircleShape)
                                                 .background(SunsetOrange.copy(alpha = 0.2f), CircleShape)
                                                 .border(2.dp, SunsetOrange, CircleShape)
-                                                .clickable { showPhotoZoomDialog = true },
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            if (!uiState.profilePhotoUri.isNullOrEmpty()) {
-                                                AsyncImage(
-                                                    model = RetrofitClient.resolveImageModel(uiState.profilePhotoUri) ?: uiState.profilePhotoUri,
-                                                    contentDescription = "Profile Photo",
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .clip(CircleShape),
-                                                    contentScale = ContentScale.Crop,
-                                                )
-                                            } else {
-                                                val initials = uiState.userInitials.ifBlank {
-                                                    val parts = uiState.userName.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-                                                    when {
-                                                        parts.size >= 2 -> "${parts.first().first()}${parts.last().first()}".uppercase()
-                                                        parts.isNotEmpty() -> parts.first().take(2).uppercase()
-                                                        else -> "K"
-                                                    }
-                                                }
-                                                Text(
-                                                    text = initials,
-                                                    color = SunsetOrange,
-                                                    fontSize = 18.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                )
-                                            }
-                                        }
+                                                .clickable { showPhotoZoomDialog = true }
+                                        )
 
                                         Spacer(modifier = Modifier.width(12.dp))
 
