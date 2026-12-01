@@ -33,11 +33,14 @@ class HomeViewModel(
         loadHomeData()
     }
 
-    private fun observeLessonProgress() {
+    private var lessonProgressJob: kotlinx.coroutines.Job? = null
+
+    private fun observeLessonProgress(explicitUserId: String? = null) {
         val progressDao = com.siamts.synapse.data.local.SynapseDatabase.getLessonProgressDao()
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        lessonProgressJob?.cancel()
+        lessonProgressJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val manager = sessionManager ?: SessionManager.getInstanceOrNull()
-            val userId = (manager?.getSessionUser()?.id ?: 1).toString()
+            val userId = explicitUserId ?: (manager?.getSessionUser()?.id ?: 1).toString()
             try {
                 // Only backfill for the actual logged-in user — never double-write to userId "1"
                 com.siamts.synapse.data.local.SynapseDatabase.backfillQuizProgressFromQuizRecords(userId)
@@ -68,7 +71,7 @@ class HomeViewModel(
         viewModelScope.launch {
             manager.sessionStateFlow.collect { sessionState ->
                 if (sessionState is com.siamts.synapse.data.local.AuthSessionState.Authenticated) {
-                    val realName = sessionState.user.name.takeIf { it.isNotBlank() } ?: "Kishore"
+                    val realName = sessionState.user.name.takeIf { it.isNotBlank() } ?: "Student"
                     val newUserId = sessionState.user.id
                     _uiState.update { current ->
                         current.copy(
@@ -76,23 +79,34 @@ class HomeViewModel(
                             profilePhotoUri = sessionState.user.photoUrl
                         )
                     }
-                    // If the userId changed (account switch), reload all stats for the new user
+                    // If the userId changed (account switch), pull remote progress & reload all stats cleanly
                     if (newUserId != lastObservedUserId && newUserId > 0) {
                         lastObservedUserId = newUserId
-                        // Reset stats to 0 immediately so there's no stale data visible
                         _uiState.update { current ->
                             current.copy(
                                 overallProgress = 0,
                                 topicsDone = 0,
                                 quizScore = 0,
                                 studyStreakDays = 0,
-                                quizzesAttempted = 0
+                                quizzesAttempted = 0,
+                                dailyTasks = emptyList(),
+                                recentSessions = emptyList()
                             )
                         }
+                        try {
+                            com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
+                                userId = newUserId,
+                                email = sessionState.user.email
+                            )
+                        } catch (_: Throwable) {}
+                        observeLessonProgress(newUserId.toString())
                         loadLocalStats()
+                        loadDailyTasks()
+                        loadHomeData()
                     }
                 } else if (sessionState is com.siamts.synapse.data.local.AuthSessionState.Unauthenticated) {
                     lastObservedUserId = -1
+                    lessonProgressJob?.cancel()
                     _uiState.update { current ->
                         current.copy(
                             overallProgress = 0,
@@ -100,6 +114,8 @@ class HomeViewModel(
                             quizScore = 0,
                             studyStreakDays = 0,
                             quizzesAttempted = 0,
+                            dailyTasks = emptyList(),
+                            recentSessions = emptyList(),
                             userName = ""
                         )
                     }
@@ -112,7 +128,7 @@ class HomeViewModel(
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val manager = sessionManager ?: SessionManager.getInstanceOrNull()
             val user = manager?.getSessionUser()
-            val userName = user?.name?.takeIf { it.isNotBlank() } ?: _uiState.value.userName.ifBlank { "Kishore" }
+            val userName = user?.name?.takeIf { it.isNotBlank() } ?: _uiState.value.userName.ifBlank { "Student" }
 
             // Strictly filter study sessions by current user
             val studySessions = try {
@@ -205,7 +221,9 @@ class HomeViewModel(
     fun addStudyTask(title: String, duration: String = "15 min") {
         if (title.isBlank()) return
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val activeUid = (sessionManager ?: SessionManager.getInstanceOrNull())?.getUserIdCached()?.takeIf { it > 0 } ?: 1
             val newTask = com.siamts.synapse.data.local.LearningTaskEntity(
+                userId = activeUid,
                 title = title.trim(),
                 duration = duration.trim(),
                 isCompleted = false
@@ -218,6 +236,10 @@ class HomeViewModel(
                         duration = newTask.duration
                     )
                 }
+                com.siamts.synapse.data.local.UserProgressSyncManager.pushFullProgress(
+                    activeUid,
+                    sessionManager?.getUserEmailCached()
+                )
             } catch (_: Throwable) {}
             loadDailyTasks()
         }
@@ -233,6 +255,11 @@ class HomeViewModel(
                         isCompleted = if (isCompleted) 1 else 0
                     )
                 }
+                val uid = sessionManager?.getUserIdCached()?.takeIf { it > 0 } ?: 1
+                com.siamts.synapse.data.local.UserProgressSyncManager.pushFullProgress(
+                    uid,
+                    sessionManager?.getUserEmailCached()
+                )
             } catch (_: Throwable) {}
             loadDailyTasks()
         }
@@ -356,11 +383,38 @@ class HomeViewModel(
         // Navigation callback handled at UI layer
     }
 
+    fun syncFromServer(isPullToRefresh: Boolean = false) {
+        viewModelScope.launch {
+            if (isPullToRefresh) {
+                _uiState.update { it.copy(isRefreshing = true) }
+            }
+            val manager = sessionManager ?: SessionManager.getInstanceOrNull()
+            val user = manager?.getSessionUser()
+            val uid = user?.id?.takeIf { it > 0 } ?: manager?.getUserIdCached()?.takeIf { it > 0 } ?: 0
+            if (uid > 0) {
+                try {
+                    com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
+                        userId = uid,
+                        email = user?.email ?: manager?.getUserEmailCached(),
+                        forceRefresh = true
+                    )
+                } catch (_: Throwable) {}
+                observeLessonProgress(uid.toString())
+            }
+            loadLocalStats()
+            loadDailyTasks()
+            loadHomeData()
+            if (isPullToRefresh) {
+                _uiState.update { it.copy(isRefreshing = false) }
+            }
+        }
+    }
+
     fun retry() {
-        loadHomeData(forceRefresh = true)
+        syncFromServer(isPullToRefresh = true)
     }
 
     fun refresh() {
-        loadHomeData(forceRefresh = true)
+        syncFromServer(isPullToRefresh = true)
     }
 }
