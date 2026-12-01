@@ -35,8 +35,9 @@ data class HomeSubjectItem(
  */
 data class HomeUiState(
     val isLoading: Boolean = false,
+    val isRefreshing: Boolean = false,
     val errorMessage: String? = null,
-    val userName: String = "Kishore",
+    val userName: String = "Student",
     val greeting: String = "Hello,",
     val mindPower: Int = 0,
     val profilePhotoUri: String? = null,
