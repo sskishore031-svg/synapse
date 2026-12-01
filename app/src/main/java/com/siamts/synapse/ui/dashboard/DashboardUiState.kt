@@ -17,9 +17,10 @@ data class PlanItem(
  */
 data class DashboardUiState(
     val isLoading: Boolean = false,
+    val isRefreshing: Boolean = false,
     val errorMessage: String? = null,
     val dateText: String = "",
-    val userName: String = "Kishore",
+    val userName: String = "Student",
     val profilePhotoUri: String? = null,
     val overallProgress: Int = 0,
     val progressMessage: String = "Welcome! Every lesson builds your foundation.",
