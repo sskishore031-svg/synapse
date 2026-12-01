@@ -45,6 +45,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.siamts.synapse.data.remote.RetrofitClient
+import com.siamts.synapse.ui.components.UserAvatarCircle
 import com.siamts.synapse.ui.theme.LocalThemeIsDark
 import com.siamts.synapse.ui.theme.SunsetOrange
 
@@ -152,24 +153,15 @@ fun ProfilePhotoZoomDialog(
                             .border(3.5.dp, SunsetOrange, CircleShape),
                         contentAlignment = Alignment.Center
                     ) {
-                        val resolvedPhoto = RetrofitClient.resolveImageModel(photoUri) ?: photoUri
-                        if (resolvedPhoto != null && (resolvedPhoto !is String || resolvedPhoto.isNotEmpty())) {
-                            AsyncImage(
-                                model = resolvedPhoto,
-                                contentDescription = "Zoomed Profile Picture",
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .clip(CircleShape),
-                                contentScale = ContentScale.Crop
-                            )
-                        } else {
-                            Text(
-                                text = initials,
-                                color = SunsetOrange,
-                                fontSize = 64.sp,
-                                fontWeight = FontWeight.ExtraBold
-                            )
-                        }
+                        UserAvatarCircle(
+                            photoUri = photoUri,
+                            initials = initials,
+                            contentDescription = "Zoomed Profile Picture",
+                            initialsColor = SunsetOrange,
+                            initialsFontSize = 64.sp,
+                            initialsFontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.fillMaxSize().clip(CircleShape)
+                        )
 
                         if (isUploading) {
                             Box(
