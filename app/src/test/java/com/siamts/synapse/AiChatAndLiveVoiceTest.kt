@@ -139,4 +139,31 @@ class AiChatAndLiveVoiceTest {
         assertNotNull(savedCard)
         assertEquals("Waves & Oscillations - AI Revision Summary", savedCard!!.savedNoteTitle)
     }
+
+    @Test
+    fun testQuizIntent_giveTimedQuizAndGiveAQuiz_showsQuizLauncherChips() {
+        val testScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        for (prompt in listOf("give timed quiz", "give a quiz", "timed quiz", "quiz me", "test me")) {
+            val viewModel = AiTutorViewModel(externalScope = testScope)
+            assertTrue("Expected isQuizActionQuery=true for '$prompt'", viewModel.isQuizActionQuery(prompt))
+            viewModel.onSendMessage(prompt)
+            val launcherMsg = viewModel.uiState.value.messages.lastOrNull { !it.isUser }
+            assertNotNull(launcherMsg)
+            assertTrue("Expected quiz launcher card for '$prompt'", launcherMsg!!.isQuizLauncherCard)
+            assertTrue(launcherMsg.text.contains("Which quiz would you like to take?"))
+            assertTrue(launcherMsg.quickActionChips.size >= 8)
+        }
+    }
+
+    @Test
+    fun testQuizIntent_nonLauncherQueries_doNotTriggerLauncher() {
+        val testScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        val viewModel = AiTutorViewModel(externalScope = testScope)
+        for (prompt in listOf("i scored 48/100 in quiz", "what is quiz", "hsjsjssjwkwnquizwhwhwjeje", "i got 80% in python quiz")) {
+            assertFalse("Expected isQuizActionQuery=false for '$prompt'", viewModel.isQuizActionQuery(prompt))
+        }
+        assertTrue(viewModel.isQuizActionQuery("give timed quiz in python"))
+        assertTrue(viewModel.isQuizActionQuery("java quiz"))
+        assertTrue(viewModel.isQuizActionQuery("quiz on sql"))
+    }
 }
