@@ -6,7 +6,7 @@ import com.google.gson.annotations.SerializedName
  * User data transfer object returned by synapse_backend authentication endpoints.
  */
 data class UserDto(
-    @SerializedName("id")
+    @SerializedName(value = "id", alternate = ["user_id"])
     val id: Int = 0,
 
     @SerializedName("name")
