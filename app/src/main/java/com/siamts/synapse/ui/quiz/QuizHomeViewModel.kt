@@ -28,8 +28,34 @@ class QuizHomeViewModel(
     private val _uiState = MutableStateFlow(QuizHomeUiState(isLoading = true))
     val uiState: StateFlow<QuizHomeUiState> = _uiState.asStateFlow()
 
+    private var lastObservedUserId: Int = -1
+
     init {
         observeCatalogSubjects()
+        observeUserSession()
+    }
+
+    private fun observeUserSession() {
+        val manager = sessionManager ?: SessionManager.getInstanceOrNull() ?: return
+        viewModelScope.launch {
+            manager.sessionStateFlow.collect { sessionState ->
+                when (sessionState) {
+                    is com.siamts.synapse.data.local.AuthSessionState.Authenticated -> {
+                        val uid = sessionState.user.id
+                        if (uid > 0 && uid != lastObservedUserId) {
+                            lastObservedUserId = uid
+                            _uiState.update { it.copy(totalAttempted = 0, mistakeCount = 0) }
+                            loadSubjects()
+                        }
+                    }
+                    is com.siamts.synapse.data.local.AuthSessionState.Unauthenticated -> {
+                        lastObservedUserId = -1
+                        _uiState.update { it.copy(totalAttempted = 0, mistakeCount = 0) }
+                    }
+                    else -> Unit
+                }
+            }
+        }
     }
 
     private fun observeCatalogSubjects() {
