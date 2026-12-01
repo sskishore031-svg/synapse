@@ -17,6 +17,8 @@ import com.siamts.synapse.data.repository.QuizRepositoryImpl
 import com.siamts.synapse.data.repository.SubjectCatalogRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.InputStreamReader
@@ -74,6 +77,7 @@ class QuizViewModel(
     var currentChapterId: String = "4"
         private set
     private var isGeneralQuiz: Boolean = false
+    private var timerJob: Job? = null
 
     // One-time navigation event
     private val _navEvent = MutableSharedFlow<QuizNavEvent>(replay = 0, extraBufferCapacity = 1)
@@ -93,6 +97,7 @@ class QuizViewModel(
     }
 
     fun loadChapterQuiz(chapterId: Int, subjectId: String) {
+        startCountdownTimer()
         val decodedSub = try { java.net.URLDecoder.decode(subjectId.trim(), "UTF-8") } catch (_: Throwable) { subjectId.trim() }
         val normSub = if (decodedSub.isNotBlank()) com.siamts.synapse.data.repository.CurriculumRepository.normalizeSubjectId(decodedSub) else ""
 
@@ -190,9 +195,10 @@ class QuizViewModel(
         val isMixedQuiz = chapterId == -888 || decodedSub.equals("MIXED", ignoreCase = true) || decodedSub.equals("MIXED_QUIZ", ignoreCase = true)
         if (isMixedQuiz) {
             scope.launch {
+                val activeUidStr = (sessionManager?.getSessionUser()?.id ?: 1).toString()
                 val lessonProgressDao = quizDao as? com.siamts.synapse.data.local.LessonProgressDao
                     ?: (QuizLocalDatabase.getInstance() as? com.siamts.synapse.data.local.LessonProgressDao)
-                val completedList = lessonProgressDao?.getProgressForUser("1")
+                val completedList = lessonProgressDao?.getProgressForUser(activeUidStr)
                     ?.filter { it.isCompleted || it.conceptDone || it.quizDone }.orEmpty()
 
                 val completedMcqs = mutableListOf<QuizQuestionDto>()
@@ -680,6 +686,9 @@ class QuizViewModel(
 
     fun submitQuiz(onSubmitted: ((QuizResultDataDto) -> Unit)? = null) {
         val state = _uiState.value
+        if (state.isSubmitting || state.isSubmitted) return
+        stopTimer()
+        _uiState.update { it.copy(isSubmitted = true) }
         val targetChapterId = if (state.chapterId > 0) state.chapterId else 4
         val subId = currentSubjectId.ifEmpty { "MATH" }
         val chapIdStr = if (currentChapterId.isNotBlank() && currentChapterId != "0") currentChapterId else targetChapterId.toString()
@@ -702,7 +711,9 @@ class QuizViewModel(
             } else {
                 scope.launch {
                     try {
+                        val activeUid = sessionManager?.getUserIdCached()?.takeIf { it > 0 } ?: 1
                         val mistake = com.siamts.synapse.data.local.MistakeQuestionEntity(
+                            userId = activeUid,
                             subjectId = subId,
                             chapterId = chapIdStr,
                             questionText = q.question,
@@ -755,7 +766,6 @@ class QuizViewModel(
                     var nextUncompleted = 1
                     for (idx in 1..5) {
                         val prog = progressDao.getChapterProgress(normTrack, idx, currentUserId)
-                            ?: progressDao.getChapterProgress(normTrack, idx, "1")
                         if (prog?.quizDone != true) {
                             nextUncompleted = idx
                             break
@@ -772,6 +782,7 @@ class QuizViewModel(
                 val canonLessonId = com.siamts.synapse.data.local.TrackMapping.canonicalLessonNumericId(normTrack, targetChapterIdx).toString()
 
                 val record = QuizRecordEntity(
+                    userId = user?.id ?: 1,
                     subjectId = normTrack,
                     chapterId = canonLessonId,
                     score = correctAnswersCount,
@@ -780,20 +791,13 @@ class QuizViewModel(
                 )
                 quizDao.insertQuizRecord(record)
 
-                // 1. Mark Quiz as completed in LessonProgressDao (updates live Track & Chapter progress)
+                // 1. Mark Quiz as completed in LessonProgressDao (strictly for this userId)
                 try {
                     progressDao.markQuizDone(
                         userId = currentUserId,
                         trackId = normTrack,
                         chapterIndex = targetChapterIdx
                     )
-                    if (currentUserId != "1") {
-                        progressDao.markQuizDone(
-                            userId = "1",
-                            trackId = normTrack,
-                            chapterIndex = targetChapterIdx
-                        )
-                    }
                 } catch (_: Throwable) {}
 
                 // 2. Automatically log Practice (Quiz) session for Progress & Analytics
@@ -808,6 +812,7 @@ class QuizViewModel(
 
                 // 3. Asynchronously sync to backend
                 try {
+                    val uidInt = user?.id ?: 1
                     com.siamts.synapse.data.local.SynapseDatabase.syncProgressToRemote(
                         trackId = normTrack,
                         lessonId = canonLessonId,
@@ -816,8 +821,9 @@ class QuizViewModel(
                         quizCompleted = true,
                         conceptDone = false,
                         quizDone = true,
-                        userId = user?.id ?: 1
+                        userId = uidInt
                     )
+                    com.siamts.synapse.data.local.UserProgressSyncManager.pushInBackground(uidInt, user?.email)
                 } catch (_: Throwable) {}
 
                 // Real-Time Milestone Notification when score >= 80%
@@ -918,4 +924,48 @@ class QuizViewModel(
     fun onPreviousClicked() = previousQuestion()
     fun onNextClicked() = nextQuestion()
     fun onSubmitClicked(onSubmitted: ((QuizResultDataDto) -> Unit)? = null) = submitQuiz(onSubmitted)
+
+    private fun startCountdownTimer() {
+        timerJob?.cancel()
+        _uiState.update {
+            it.copy(
+                remainingSeconds = 600,
+                timerText = "10:00",
+                isSubmitted = false
+            )
+        }
+        timerJob = scope.launch {
+            while (isActive && !_uiState.value.isSubmitted && _uiState.value.remainingSeconds > 0) {
+                delay(1000L)
+                if (!isActive || _uiState.value.isSubmitted) break
+                val nextSeconds = (_uiState.value.remainingSeconds - 1).coerceAtLeast(0)
+                _uiState.update {
+                    it.copy(
+                        remainingSeconds = nextSeconds,
+                        timerText = formatTimer(nextSeconds)
+                    )
+                }
+                if (nextSeconds == 0) {
+                    submitQuiz()
+                    break
+                }
+            }
+        }
+    }
+
+    fun stopTimer() {
+        timerJob?.cancel()
+        timerJob = null
+    }
+
+    private fun formatTimer(totalSeconds: Int): String {
+        val mins = totalSeconds / 60
+        val secs = totalSeconds % 60
+        return String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+    }
+
+    override fun onCleared() {
+        stopTimer()
+        super.onCleared()
+    }
 }
