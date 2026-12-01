@@ -30,6 +30,7 @@ data class SubjectDetailUiState(
     val totalChapters: Int = 4,
     val chapters: List<SubjectChapterDetailItem> = emptyList(),
     val isLoading: Boolean = false,
+    val isRefreshing: Boolean = false,
     val errorMessage: String? = null,
 )
 
