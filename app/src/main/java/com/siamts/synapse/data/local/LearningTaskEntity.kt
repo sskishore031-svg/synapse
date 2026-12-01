@@ -5,6 +5,7 @@ package com.siamts.synapse.data.local
  */
 data class LearningTaskEntity(
     val id: Long = 0,
+    val userId: Int = 1,
     val title: String,
     val category: String = "Lesson", // e.g. Lesson, Quiz, Revision
     val duration: String = "15 min",
