@@ -100,7 +100,7 @@ class RoadmapViewModel(
                 val userIdStr = userId.toString()
                 val freshCached = if (dao != null) {
                     try {
-                        (dao.getProgressForUser(userIdStr) + dao.getProgressForUser("1")).distinctBy { "${it.trackId}_${it.chapterIndex}" }
+                        dao.getProgressForUser(userIdStr).distinctBy { "${it.trackId}_${it.chapterIndex}" }
                     } catch (_: Throwable) {
                         emptyList()
                     }
@@ -121,9 +121,9 @@ class RoadmapViewModel(
                 null
             } ?: return@launch
 
-            // Immediate synchronous check from local database/memory
+            // Immediate synchronous check from local database/memory strictly for active userId
             val cachedProgress = try {
-                (dao.getProgressForUser(userIdStr) + dao.getProgressForUser("1"))
+                dao.getProgressForUser(userIdStr)
             } catch (_: Throwable) {
                 emptyList()
             }
