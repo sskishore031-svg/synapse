@@ -68,10 +68,22 @@ class LoginViewModel(
                 val user = response?.user
                 val token = response?.token
 
+                // Wipe any previous account's in-memory progress & pull state before saving session
+                com.siamts.synapse.data.local.UserProgressSyncManager.resetPullCache()
+                try {
+                    com.siamts.synapse.data.local.QuizLocalDatabase.getInstanceOrNull()?.clearInMemoryProgressCache()
+                } catch (_: Throwable) {}
+
                 // Persist session into DataStore Preferences
                 val manager = sessionManager ?: SessionManager.getInstanceOrNull()
                 if (user != null) {
                     manager?.saveSession(user, token)
+                    // Pull this specific user's saved MySQL progress into Room DB immediately
+                    com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
+                        userId = user.id,
+                        email = user.email,
+                        forceRefresh = true
+                    )
                 } else {
                     val fallbackName = identifier.substringBefore("@").replaceFirstChar { it.uppercase() }
                     val fallbackEmail = if (identifier.contains("@")) identifier else "$identifier@synapse.ai"
