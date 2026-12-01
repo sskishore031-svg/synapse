@@ -39,6 +39,7 @@ data class SearchResultItem(
  * UI State for the Choose Your Subjects / Personal Learning Library Screen.
  */
 data class SubjectSelectionUiState(
+    val isRefreshing: Boolean = false,
     val headerTag: String = "YOUR PERSONAL LEARNING LIBRARY",
     val title: String = "Choose Your Subjects",
     val searchQuery: String = "",
