@@ -15,7 +15,7 @@ import kotlinx.coroutines.launch
 data class AchievementsUiState(
     val isLoading: Boolean = false,
     val errorMessage: String? = null,
-    val totalBadgesText: String = "8 Badges Earned",
+    val totalBadgesText: String = "0 Badges Earned",
     val badges: List<AchievementBadgeDto> = emptyList()
 )
 
@@ -40,10 +40,11 @@ class AchievementsViewModel(
 
             val result = repository.getAchievements(userId = userId, email = email)
             result.onSuccess { response ->
+                val unlocked = response.achievements.count { it.isUnlocked }
                 _uiState.update {
                     it.copy(
                         isLoading = false,
-                        totalBadgesText = "${response.totalBadges} Badges Earned",
+                        totalBadgesText = "$unlocked Badges Earned",
                         badges = response.achievements
                     )
                 }
