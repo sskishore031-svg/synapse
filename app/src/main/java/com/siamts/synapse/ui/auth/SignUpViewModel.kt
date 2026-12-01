@@ -111,6 +111,12 @@ class SignUpViewModel(
                 val user = response?.user
                 val token = response?.token
 
+                // Brand-new signup starts with a clean empty slate
+                com.siamts.synapse.data.local.UserProgressSyncManager.resetPullCache()
+                try {
+                    com.siamts.synapse.data.local.QuizLocalDatabase.getInstanceOrNull()?.clearInMemoryProgressCache()
+                } catch (_: Throwable) {}
+
                 // Persist session into DataStore Preferences
                 val manager = sessionManager ?: SessionManager.getInstanceOrNull()
                 if (user != null) {
