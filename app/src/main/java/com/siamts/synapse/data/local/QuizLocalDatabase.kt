@@ -39,11 +39,22 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     private var isNotificationsLoaded = false
     private val hasAndroidContext = context != null
 
+    private fun resolveActiveUserId(explicitUserId: Int = 0): Int {
+        if (explicitUserId > 0) return explicitUserId
+        return try {
+            val cached = SessionManager.getInstanceOrNull()?.getUserIdCached() ?: 0
+            if (cached > 0) cached else 1
+        } catch (_: Throwable) {
+            1
+        }
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS quiz_records (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL DEFAULT 1,
                 subject_id TEXT NOT NULL,
                 chapter_id TEXT NOT NULL,
                 score INTEGER NOT NULL,
@@ -111,6 +122,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             """
             CREATE TABLE IF NOT EXISTS learning_plan_tasks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL DEFAULT 1,
                 title TEXT NOT NULL,
                 category TEXT NOT NULL,
                 duration TEXT NOT NULL,
@@ -160,6 +172,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             CREATE TABLE IF NOT EXISTS chat_messages (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
+                user_id INTEGER NOT NULL DEFAULT 1,
                 sender_name TEXT NOT NULL,
                 text TEXT NOT NULL,
                 time_ago TEXT NOT NULL,
@@ -180,9 +193,10 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             """
             CREATE TABLE IF NOT EXISTS mistake_vault (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL DEFAULT 1,
                 subject_id TEXT NOT NULL,
                 chapter_id TEXT NOT NULL,
-                question_text TEXT NOT NULL UNIQUE,
+                question_text TEXT NOT NULL,
                 option_a TEXT NOT NULL,
                 option_b TEXT NOT NULL,
                 option_c TEXT NOT NULL,
@@ -190,7 +204,8 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
                 correct_option TEXT NOT NULL,
                 explanation TEXT,
                 question_json TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                UNIQUE(user_id, question_text)
             )
             """.trimIndent()
         )
@@ -228,6 +243,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             """
             CREATE TABLE IF NOT EXISTS notifications (
                 id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL DEFAULT 1,
                 title TEXT NOT NULL,
                 body TEXT NOT NULL,
                 timestamp INTEGER NOT NULL,
@@ -245,14 +261,60 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
         try { db.execSQL("ALTER TABLE lesson_progress ADD COLUMN chapter_index INTEGER NOT NULL DEFAULT 1") } catch (_: Throwable) {}
         try { db.execSQL("ALTER TABLE lesson_progress ADD COLUMN concept_done INTEGER NOT NULL DEFAULT 0") } catch (_: Throwable) {}
         try { db.execSQL("ALTER TABLE lesson_progress ADD COLUMN quiz_done INTEGER NOT NULL DEFAULT 0") } catch (_: Throwable) {}
+        try { db.execSQL("ALTER TABLE quiz_records ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1") } catch (_: Throwable) {}
+        try { db.execSQL("ALTER TABLE learning_plan_tasks ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1") } catch (_: Throwable) {}
+        try { db.execSQL("ALTER TABLE chat_messages ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1") } catch (_: Throwable) {}
+        try { db.execSQL("ALTER TABLE mistake_vault ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1") } catch (_: Throwable) {}
+        try { db.execSQL("ALTER TABLE notifications ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1") } catch (_: Throwable) {}
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         try {
-            // Version 10 migration: Recreate curriculum, questions, and in-chat quiz tables for 4 placement tracks with fresh zero-default state
-            db.execSQL("DROP TABLE IF EXISTS quiz_questions")
-            db.execSQL("DROP TABLE IF EXISTS subject_chapters")
-            db.execSQL("DROP TABLE IF EXISTS chapter_lessons")
+            if (oldVersion < 11) {
+                try { db.execSQL("ALTER TABLE quiz_records ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1") } catch (_: Throwable) {}
+                try { db.execSQL("ALTER TABLE learning_plan_tasks ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1") } catch (_: Throwable) {}
+                try { db.execSQL("ALTER TABLE chat_messages ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1") } catch (_: Throwable) {}
+                try { db.execSQL("ALTER TABLE notifications ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1") } catch (_: Throwable) {}
+                // Migrate mistake_vault so UNIQUE constraint is per-(user_id, question_text)
+                try {
+                    db.execSQL("ALTER TABLE mistake_vault ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1")
+                } catch (_: Throwable) {}
+                try {
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS mistake_vault_v11 (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            user_id INTEGER NOT NULL DEFAULT 1,
+                            subject_id TEXT NOT NULL,
+                            chapter_id TEXT NOT NULL,
+                            question_text TEXT NOT NULL,
+                            option_a TEXT NOT NULL,
+                            option_b TEXT NOT NULL,
+                            option_c TEXT NOT NULL,
+                            option_d TEXT NOT NULL,
+                            correct_option TEXT NOT NULL,
+                            explanation TEXT,
+                            question_json TEXT NOT NULL,
+                            created_at INTEGER NOT NULL,
+                            UNIQUE(user_id, question_text)
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        INSERT OR IGNORE INTO mistake_vault_v11 (id, user_id, subject_id, chapter_id, question_text, option_a, option_b, option_c, option_d, correct_option, explanation, question_json, created_at)
+                        SELECT id, user_id, subject_id, chapter_id, question_text, option_a, option_b, option_c, option_d, correct_option, explanation, question_json, created_at FROM mistake_vault
+                        """.trimIndent()
+                    )
+                    db.execSQL("DROP TABLE IF EXISTS mistake_vault")
+                    db.execSQL("ALTER TABLE mistake_vault_v11 RENAME TO mistake_vault")
+                } catch (_: Throwable) {}
+            }
+            if (oldVersion < 10) {
+                db.execSQL("DROP TABLE IF EXISTS quiz_questions")
+                db.execSQL("DROP TABLE IF EXISTS subject_chapters")
+                db.execSQL("DROP TABLE IF EXISTS chapter_lessons")
+            }
             onCreate(db)
         } catch (_: Throwable) {
             try {
@@ -262,14 +324,19 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun insertQuizRecord(record: QuizRecordEntity): Long = withContext(Dispatchers.IO) {
+        val targetUserId = resolveActiveUserId(record.userId)
         val assignedId = System.currentTimeMillis()
-        val recordWithId = record.copy(id = if (record.id > 0) record.id else assignedId)
+        val recordWithId = record.copy(
+            id = if (record.id > 0) record.id else assignedId,
+            userId = targetUserId
+        )
         inMemoryRecords.add(recordWithId)
 
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
                 val values = ContentValues().apply {
+                    put("user_id", targetUserId)
                     put("subject_id", record.subjectId)
                     put("chapter_id", record.chapterId)
                     put("score", record.score)
@@ -286,8 +353,9 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun getAllRecords(): List<QuizRecordEntity> = withContext(Dispatchers.IO) {
+        val targetUserId = resolveActiveUserId()
         if (!hasAndroidContext) {
-            return@withContext inMemoryRecords.toList()
+            return@withContext inMemoryRecords.filter { it.userId == targetUserId }.toList()
         }
 
         try {
@@ -295,8 +363,8 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             val cursor = db.query(
                 "quiz_records",
                 null,
-                null,
-                null,
+                "user_id = ?",
+                arrayOf(targetUserId.toString()),
                 null,
                 null,
                 "completed_at DESC"
@@ -304,6 +372,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             val list = mutableListOf<QuizRecordEntity>()
             cursor.use { c ->
                 val idCol = c.getColumnIndex("id")
+                val uidCol = c.getColumnIndex("user_id")
                 val subCol = c.getColumnIndex("subject_id")
                 val chapCol = c.getColumnIndex("chapter_id")
                 val scoreCol = c.getColumnIndex("score")
@@ -314,6 +383,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
                     list.add(
                         QuizRecordEntity(
                             id = if (idCol >= 0) c.getLong(idCol) else 0L,
+                            userId = if (uidCol >= 0) c.getInt(uidCol) else targetUserId,
                             subjectId = if (subCol >= 0) c.getString(subCol) else "",
                             chapterId = if (chapCol >= 0) c.getString(chapCol) else "",
                             score = if (scoreCol >= 0) c.getInt(scoreCol) else 0,
@@ -323,9 +393,9 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
                     )
                 }
             }
-            if (list.isNotEmpty()) list else inMemoryRecords.toList()
+            if (list.isNotEmpty()) list else inMemoryRecords.filter { it.userId == targetUserId }.toList()
         } catch (_: Throwable) {
-            inMemoryRecords.toList()
+            inMemoryRecords.filter { it.userId == targetUserId }.toList()
         }
     }
 
@@ -464,15 +534,17 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun insertMistake(mistake: MistakeQuestionEntity): Long = withContext(Dispatchers.IO) {
+        val targetUserId = resolveActiveUserId(mistake.userId)
         val assignedId = if (mistake.id > 0) mistake.id else System.currentTimeMillis()
-        val entry = mistake.copy(id = assignedId)
-        inMemoryMistakes.removeAll { it.questionText.trim().equals(mistake.questionText.trim(), ignoreCase = true) }
+        val entry = mistake.copy(id = assignedId, userId = targetUserId)
+        inMemoryMistakes.removeAll { it.userId == targetUserId && it.questionText.trim().equals(mistake.questionText.trim(), ignoreCase = true) }
         inMemoryMistakes.add(0, entry)
 
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
                 val values = ContentValues().apply {
+                    put("user_id", targetUserId)
                     put("subject_id", mistake.subjectId)
                     put("chapter_id", mistake.chapterId)
                     put("question_text", mistake.questionText)
@@ -499,16 +571,17 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun getAllMistakes(): List<MistakeQuestionEntity> = withContext(Dispatchers.IO) {
+        val targetUserId = resolveActiveUserId()
         if (!hasAndroidContext) {
-            return@withContext inMemoryMistakes.toList()
+            return@withContext inMemoryMistakes.filter { it.userId == targetUserId }.toList()
         }
         try {
             val db = readableDatabase
             val cursor = db.query(
                 "mistake_vault",
                 null,
-                null,
-                null,
+                "user_id = ?",
+                arrayOf(targetUserId.toString()),
                 null,
                 null,
                 "created_at DESC"
@@ -516,6 +589,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             val list = mutableListOf<MistakeQuestionEntity>()
             cursor.use { c ->
                 val idCol = c.getColumnIndex("id")
+                val uidCol = c.getColumnIndex("user_id")
                 val subCol = c.getColumnIndex("subject_id")
                 val chapCol = c.getColumnIndex("chapter_id")
                 val qCol = c.getColumnIndex("question_text")
@@ -532,6 +606,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
                     list.add(
                         MistakeQuestionEntity(
                             id = if (idCol >= 0) c.getLong(idCol) else 0L,
+                            userId = if (uidCol >= 0) c.getInt(uidCol) else targetUserId,
                             subjectId = if (subCol >= 0) c.getString(subCol) else "",
                             chapterId = if (chapCol >= 0) c.getString(chapCol) else "1",
                             questionText = if (qCol >= 0) c.getString(qCol) else "",
@@ -547,12 +622,12 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
                     )
                 }
             }
-            if (list.isEmpty() && inMemoryMistakes.isNotEmpty()) {
-                return@withContext inMemoryMistakes.toList()
+            if (list.isEmpty() && inMemoryMistakes.any { it.userId == targetUserId }) {
+                return@withContext inMemoryMistakes.filter { it.userId == targetUserId }.toList()
             }
             list
         } catch (_: Throwable) {
-            inMemoryMistakes.toList()
+            inMemoryMistakes.filter { it.userId == targetUserId }.toList()
         }
     }
 
@@ -563,12 +638,13 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun removeMistake(questionText: String): Int = withContext(Dispatchers.IO) {
+        val targetUserId = resolveActiveUserId()
         val trimmed = questionText.trim()
-        val removedMemory = if (inMemoryMistakes.removeIf { it.questionText.trim().equals(trimmed, ignoreCase = true) }) 1 else 0
+        val removedMemory = if (inMemoryMistakes.removeIf { it.userId == targetUserId && it.questionText.trim().equals(trimmed, ignoreCase = true) }) 1 else 0
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
-                val count = db.delete("mistake_vault", "question_text = ?", arrayOf(trimmed))
+                val count = db.delete("mistake_vault", "user_id = ? AND question_text = ?", arrayOf(targetUserId.toString(), trimmed))
                 return@withContext if (count > 0) count else removedMemory
             } catch (_: Throwable) {
                 return@withContext removedMemory
@@ -578,21 +654,22 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun getMistakeCount(): Int = withContext(Dispatchers.IO) {
+        val targetUserId = resolveActiveUserId()
         if (!hasAndroidContext) {
-            return@withContext inMemoryMistakes.size
+            return@withContext inMemoryMistakes.count { it.userId == targetUserId }
         }
         try {
             val db = readableDatabase
-            val cursor = db.rawQuery("SELECT COUNT(*) FROM mistake_vault", null)
+            val cursor = db.rawQuery("SELECT COUNT(*) FROM mistake_vault WHERE user_id = ?", arrayOf(targetUserId.toString()))
             cursor.use { c ->
                 if (c.moveToNext()) {
                     val count = c.getInt(0)
-                    return@withContext if (count > 0) count else inMemoryMistakes.size
+                    return@withContext if (count > 0) count else inMemoryMistakes.count { it.userId == targetUserId }
                 }
             }
-            inMemoryMistakes.size
+            inMemoryMistakes.count { it.userId == targetUserId }
         } catch (_: Throwable) {
-            inMemoryMistakes.size
+            inMemoryMistakes.count { it.userId == targetUserId }
         }
     }
 
@@ -774,8 +851,9 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     // =========================================================================
 
     override suspend fun getAllTasks(): List<LearningTaskEntity> = withContext(Dispatchers.IO) {
+        val targetUserId = resolveActiveUserId()
         if (!hasAndroidContext) {
-            return@withContext inMemoryTasks.toList()
+            return@withContext inMemoryTasks.filter { it.userId == targetUserId }.toList()
         }
 
         try {
@@ -783,8 +861,8 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             val cursor = db.query(
                 "learning_plan_tasks",
                 null,
-                null,
-                null,
+                "user_id = ?",
+                arrayOf(targetUserId.toString()),
                 null,
                 null,
                 "id DESC"
@@ -792,6 +870,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             val list = mutableListOf<LearningTaskEntity>()
             cursor.use { c ->
                 val idCol = c.getColumnIndex("id")
+                val uidCol = c.getColumnIndex("user_id")
                 val titleCol = c.getColumnIndex("title")
                 val catCol = c.getColumnIndex("category")
                 val durCol = c.getColumnIndex("duration")
@@ -802,6 +881,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
                     list.add(
                         LearningTaskEntity(
                             id = if (idCol >= 0) c.getLong(idCol) else 0L,
+                            userId = if (uidCol >= 0) c.getInt(uidCol) else targetUserId,
                             title = if (titleCol >= 0) c.getString(titleCol) else "",
                             category = if (catCol >= 0) c.getString(catCol) else "Lesson",
                             duration = if (durCol >= 0) c.getString(durCol) else "15 min",
@@ -813,19 +893,24 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             }
             list
         } catch (_: Throwable) {
-            inMemoryTasks.toList()
+            inMemoryTasks.filter { it.userId == targetUserId }.toList()
         }
     }
 
     override suspend fun insertTask(task: LearningTaskEntity): Long = withContext(Dispatchers.IO) {
+        val targetUserId = resolveActiveUserId(task.userId)
         val assignedId = System.currentTimeMillis()
-        val taskWithId = task.copy(id = if (task.id > 0) task.id else assignedId)
+        val taskWithId = task.copy(
+            id = if (task.id > 0) task.id else assignedId,
+            userId = targetUserId
+        )
         inMemoryTasks.add(taskWithId)
 
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
                 val values = ContentValues().apply {
+                    put("user_id", targetUserId)
                     put("title", task.title)
                     put("category", task.category)
                     put("duration", task.duration)
@@ -841,8 +926,9 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun updateTaskCompletion(taskId: Long, isCompleted: Boolean) = withContext(Dispatchers.IO) {
+        val targetUserId = resolveActiveUserId()
         for (i in inMemoryTasks.indices) {
-            if (inMemoryTasks[i].id == taskId) {
+            if (inMemoryTasks[i].id == taskId && inMemoryTasks[i].userId == targetUserId) {
                 inMemoryTasks[i] = inMemoryTasks[i].copy(isCompleted = isCompleted)
                 break
             }
@@ -854,18 +940,19 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
                 val values = ContentValues().apply {
                     put("is_completed", if (isCompleted) 1 else 0)
                 }
-                db.update("learning_plan_tasks", values, "id = ?", arrayOf(taskId.toString()))
+                db.update("learning_plan_tasks", values, "id = ? AND user_id = ?", arrayOf(taskId.toString(), targetUserId.toString()))
             } catch (_: Throwable) {}
         }
     }
 
     override suspend fun deleteTask(taskId: Long) = withContext(Dispatchers.IO) {
-        inMemoryTasks.removeAll { it.id == taskId }
+        val targetUserId = resolveActiveUserId()
+        inMemoryTasks.removeAll { it.id == taskId && it.userId == targetUserId }
 
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
-                db.delete("learning_plan_tasks", "id = ?", arrayOf(taskId.toString()))
+                db.delete("learning_plan_tasks", "id = ? AND user_id = ?", arrayOf(taskId.toString(), targetUserId.toString()))
             } catch (_: Throwable) {}
         }
     }
@@ -1296,18 +1383,21 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun saveMessages(sessionId: String, messages: List<ChatMessageEntity>) = withContext(Dispatchers.IO) {
-        inMemoryChatMessages[sessionId] = messages
+        val activeUid = resolveActiveUserId(messages.firstOrNull()?.userId ?: 0)
+        val scopedMessages = messages.map { it.copy(userId = activeUid) }
+        inMemoryChatMessages[sessionId] = scopedMessages
 
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
                 db.beginTransaction()
                 try {
-                    db.delete("chat_messages", "session_id = ?", arrayOf(sessionId))
-                    for (msg in messages) {
+                    db.delete("chat_messages", "session_id = ? AND user_id = ?", arrayOf(sessionId, activeUid.toString()))
+                    for (msg in scopedMessages) {
                         val values = ContentValues().apply {
                             put("id", msg.id)
                             put("session_id", sessionId)
+                            put("user_id", activeUid)
                             put("sender_name", msg.senderName)
                             put("text", msg.text)
                             put("time_ago", msg.timeAgo)
@@ -1333,8 +1423,9 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun getMessagesForSession(sessionId: String): List<ChatMessageEntity> = withContext(Dispatchers.IO) {
+        val activeUid = resolveActiveUserId()
         if (!hasAndroidContext) {
-            return@withContext inMemoryChatMessages[sessionId].orEmpty()
+            return@withContext inMemoryChatMessages[sessionId].orEmpty().filter { it.userId == activeUid }
         }
 
         try {
@@ -1342,19 +1433,21 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             val cursor = db.query(
                 "chat_messages",
                 null,
-                "session_id = ?",
-                arrayOf(sessionId),
+                "session_id = ? AND user_id = ?",
+                arrayOf(sessionId, activeUid.toString()),
                 null,
                 null,
                 "timestamp ASC"
             )
             val list = mutableListOf<ChatMessageEntity>()
             cursor.use {
+                val uidCol = it.getColumnIndex("user_id")
                 while (it.moveToNext()) {
                     list.add(
                         ChatMessageEntity(
                             id = it.getString(it.getColumnIndexOrThrow("id")),
                             sessionId = sessionId,
+                            userId = if (uidCol >= 0) it.getInt(uidCol) else activeUid,
                             senderName = it.getString(it.getColumnIndexOrThrow("sender_name")),
                             text = it.getString(it.getColumnIndexOrThrow("text")),
                             timeAgo = it.getString(it.getColumnIndexOrThrow("time_ago")),
@@ -1374,15 +1467,16 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             }
             if (list.isNotEmpty()) return@withContext list
         } catch (_: Throwable) {}
-        inMemoryChatMessages[sessionId].orEmpty()
+        inMemoryChatMessages[sessionId].orEmpty().filter { it.userId == activeUid }
     }
 
     override suspend fun deleteMessagesForSession(sessionId: String) = withContext(Dispatchers.IO) {
+        val activeUid = resolveActiveUserId()
         inMemoryChatMessages.remove(sessionId)
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
-                db.delete("chat_messages", "session_id = ?", arrayOf(sessionId))
+                db.delete("chat_messages", "session_id = ? AND user_id = ?", arrayOf(sessionId, activeUid.toString()))
             } catch (_: Throwable) {}
         }
     }
@@ -1419,11 +1513,9 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun getAllSessions(): List<StudySessionEntity> = withContext(Dispatchers.IO) {
-        val currentUserId = try {
-            com.siamts.synapse.data.local.SessionManager.getInstanceOrNull()?.getSessionUser()?.id ?: 1
-        } catch (_: Throwable) { 1 }
+        val currentUserId = resolveActiveUserId()
         if (!hasAndroidContext) {
-            return@withContext inMemoryStudySessions.filter { it.userId == currentUserId || currentUserId == 1 }.toList()
+            return@withContext inMemoryStudySessions.filter { it.userId == currentUserId }.toList()
         }
         val list = mutableListOf<StudySessionEntity>()
         try {
@@ -1457,7 +1549,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             }
             list
         } catch (_: Throwable) {
-            inMemoryStudySessions.filter { it.userId == currentUserId || currentUserId == 1 }.toList()
+            inMemoryStudySessions.filter { it.userId == currentUserId }.toList()
         }
     }
 
@@ -1484,16 +1576,17 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
         // From quiz records
         val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
         getAllRecords().forEach { dates.add(sdf.format(java.util.Date(it.completedAt))) }
-        // From study notes
-        getAllNotes(1).forEach { dates.add(sdf.format(java.util.Date(it.createdAt))) }
+        // From study notes (strictly active user)
+        getAllNotes(resolveActiveUserId()).forEach { dates.add(sdf.format(java.util.Date(it.createdAt))) }
         dates.filter { it.isNotBlank() }.sorted()
     }
 
     override suspend fun clearSessions() = withContext(Dispatchers.IO) {
-        inMemoryStudySessions.clear()
+        val targetUserId = resolveActiveUserId()
+        inMemoryStudySessions.removeAll { it.userId == targetUserId }
         if (hasAndroidContext) {
             try {
-                writableDatabase.delete("study_sessions", null, null)
+                writableDatabase.delete("study_sessions", "user_id = ?", arrayOf(targetUserId.toString()))
             } catch (_: Throwable) {}
         }
         Unit
@@ -1515,12 +1608,11 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             lessonId = if (progress.lessonId.isNotBlank()) progress.lessonId else numericId
         )
 
+        // Strictly store under progress.userId ONLY — NEVER duplicate into userId "1"
         inMemoryLessonProgress["${progress.userId}_${normTrack}_$idx"] = entityToSave
         inMemoryLessonProgress["${progress.userId}_${entityToSave.lessonId}"] = entityToSave
         inMemoryLessonProgress["${progress.userId}_$numericId"] = entityToSave
         inMemoryLessonProgress["${progress.userId}_$canonicalKey"] = entityToSave
-        inMemoryLessonProgress["1_${normTrack}_$idx"] = entityToSave
-        inMemoryLessonProgress["1_$numericId"] = entityToSave
 
         progressStateFlow.value = inMemoryLessonProgress.values.distinctBy { "${it.userId}_${it.trackId}_${it.chapterIndex}" }
 
@@ -1625,8 +1717,6 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
         val normTrack = TrackMapping.getTrackForChapter(lessonId)
         val idx = TrackMapping.chapterIndex(lessonId, normTrack)
         return inMemoryLessonProgress["${userId}_${normTrack}_$idx"]
-            ?: inMemoryLessonProgress["1_${normTrack}_$idx"]
-            ?: inMemoryLessonProgress["1_$lessonId"]
     }
 
     override suspend fun getChapterProgress(
@@ -1650,11 +1740,11 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
         val normTrack = TrackMapping.normalizeTrackId(trackId)
         val idx = chapterIndex.coerceIn(1, 5)
         return kotlinx.coroutines.flow.flow {
-            val initial = getChapterProgress(normTrack, idx, userId) ?: getChapterProgress(normTrack, idx, "1")
+            val initial = getChapterProgress(normTrack, idx, userId)
             emit(initial)
             progressStateFlow.collect { list ->
                 val found = list.firstOrNull {
-                    (it.userId == userId || it.userId == "1") &&
+                    it.userId == userId &&
                     TrackMapping.normalizeTrackId(it.trackId) == normTrack &&
                     it.chapterIndex == idx
                 }
@@ -1687,9 +1777,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
         val keysToRemove = listOf(
             "${userId}_${normTrack}_$idx",
             "${userId}_$numericId",
-            "${userId}_${TrackMapping.canonicalLessonKey(normTrack, idx)}",
-            "1_${normTrack}_$idx",
-            "1_$numericId"
+            "${userId}_${TrackMapping.canonicalLessonKey(normTrack, idx)}"
         )
         keysToRemove.forEach { inMemoryLessonProgress.remove(it) }
 
@@ -1698,7 +1786,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
-                db.delete("lesson_progress", "track_id = ? AND (lesson_id = ? OR chapter_index = ?) AND (user_id = ? OR user_id = '1')", arrayOf(normTrack, numericId, idx.toString(), userId))
+                db.delete("lesson_progress", "track_id = ? AND (lesson_id = ? OR chapter_index = ?) AND user_id = ?", arrayOf(normTrack, numericId, idx.toString(), userId))
             } catch (_: Throwable) {}
         }
         resetEntity
@@ -1721,7 +1809,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
                 val cursor = db.query(
                     "lesson_progress",
                     null,
-                    "(lesson_id = ? OR lesson_id = ?) AND (user_id = ? OR user_id = '1')",
+                    "(lesson_id = ? OR lesson_id = ?) AND user_id = ?",
                     arrayOf(lessonId, numericId, userId),
                     null, null, "completed_at DESC"
                 )
@@ -1842,7 +1930,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     ) = withContext(Dispatchers.IO) {
         val norm = TrackMapping.normalizeTrackId(trackId)
         val keysToRemove = inMemoryLessonProgress.filter { 
-            (it.value.userId == userId || it.value.userId == "1") && TrackMapping.normalizeTrackId(it.value.trackId) == norm 
+            it.value.userId == userId && TrackMapping.normalizeTrackId(it.value.trackId) == norm 
         }.keys
         keysToRemove.forEach { inMemoryLessonProgress.remove(it) }
         progressStateFlow.value = inMemoryLessonProgress.values.distinctBy { "${it.userId}_${it.trackId}_${it.chapterIndex}" }
@@ -1850,7 +1938,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
-                db.delete("lesson_progress", "track_id = ? AND (user_id = ? OR user_id = '1')", arrayOf(norm, userId))
+                db.delete("lesson_progress", "track_id = ? AND user_id = ?", arrayOf(norm, userId))
             } catch (_: Throwable) {}
         }
         Unit
@@ -1874,14 +1962,18 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
         Unit
     }
 
+    private var lastLoadedNotificationsUserId: Int = -1
+
     private fun loadNotificationsFromDbIfNeeded() {
-        if (isNotificationsLoaded || !hasAndroidContext) return
+        val activeUid = resolveActiveUserId()
+        if ((isNotificationsLoaded && lastLoadedNotificationsUserId == activeUid) || !hasAndroidContext) return
         try {
             val db = readableDatabase
             db.execSQL(
                 """
                 CREATE TABLE IF NOT EXISTS notifications (
                     id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL DEFAULT 1,
                     title TEXT NOT NULL,
                     body TEXT NOT NULL,
                     timestamp INTEGER NOT NULL,
@@ -1892,9 +1984,10 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
                 )
                 """.trimIndent()
             )
+            try { db.execSQL("ALTER TABLE notifications ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1") } catch (_: Throwable) {}
             val cursor = db.rawQuery(
-                "SELECT id, title, body, timestamp, type, is_read, action_route, icon_emoji FROM notifications ORDER BY timestamp DESC",
-                null
+                "SELECT id, title, body, timestamp, type, is_read, action_route, icon_emoji FROM notifications WHERE user_id = ? ORDER BY timestamp DESC",
+                arrayOf(activeUid.toString())
             )
             val list = mutableListOf<NotificationEntity>()
             cursor.use { c ->
@@ -1902,6 +1995,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
                     list.add(
                         NotificationEntity(
                             id = c.getString(0),
+                            userId = activeUid,
                             title = c.getString(1),
                             body = c.getString(2),
                             timestamp = c.getLong(3),
@@ -1917,29 +2011,33 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
             inMemoryNotifications.addAll(list)
             notificationsStateFlow.value = list
             unreadCountStateFlow.value = list.count { !it.isRead }
+            lastLoadedNotificationsUserId = activeUid
             isNotificationsLoaded = true
         } catch (_: Throwable) {}
     }
 
     override suspend fun insertNotification(notification: NotificationEntity): Long = withContext(Dispatchers.IO) {
+        val activeUid = resolveActiveUserId(notification.userId)
+        val scoped = notification.copy(userId = activeUid)
         loadNotificationsFromDbIfNeeded()
-        inMemoryNotifications.removeIf { it.id == notification.id }
-        inMemoryNotifications.add(0, notification)
-        notificationsStateFlow.value = inMemoryNotifications.toList()
-        unreadCountStateFlow.value = inMemoryNotifications.count { !it.isRead }
+        inMemoryNotifications.removeIf { it.id == scoped.id }
+        inMemoryNotifications.add(0, scoped)
+        notificationsStateFlow.value = inMemoryNotifications.filter { it.userId == activeUid }.toList()
+        unreadCountStateFlow.value = notificationsStateFlow.value.count { !it.isRead }
 
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
                 val values = ContentValues().apply {
-                    put("id", notification.id)
-                    put("title", notification.title)
-                    put("body", notification.body)
-                    put("timestamp", notification.timestamp)
-                    put("type", notification.type)
-                    put("is_read", if (notification.isRead) 1 else 0)
-                    put("action_route", notification.actionRoute)
-                    put("icon_emoji", notification.iconEmoji)
+                    put("id", scoped.id)
+                    put("user_id", activeUid)
+                    put("title", scoped.title)
+                    put("body", scoped.body)
+                    put("timestamp", scoped.timestamp)
+                    put("type", scoped.type)
+                    put("is_read", if (scoped.isRead) 1 else 0)
+                    put("action_route", scoped.actionRoute)
+                    put("icon_emoji", scoped.iconEmoji)
                 }
                 db.insertWithOnConflict("notifications", null, values, SQLiteDatabase.CONFLICT_REPLACE)
             } catch (_: Throwable) {
@@ -1957,48 +2055,54 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
 
     override suspend fun getAllNotifications(): List<NotificationEntity> = withContext(Dispatchers.IO) {
         loadNotificationsFromDbIfNeeded()
-        inMemoryNotifications.toList()
+        val activeUid = resolveActiveUserId()
+        inMemoryNotifications.filter { it.userId == activeUid }.toList()
     }
 
     override suspend fun markAsRead(id: String) = withContext(Dispatchers.IO) {
+        val activeUid = resolveActiveUserId()
         loadNotificationsFromDbIfNeeded()
-        val index = inMemoryNotifications.indexOfFirst { it.id == id }
+        val index = inMemoryNotifications.indexOfFirst { it.id == id && it.userId == activeUid }
         if (index != -1) {
             val updated = inMemoryNotifications[index].copy(isRead = true)
             inMemoryNotifications[index] = updated
-            notificationsStateFlow.value = inMemoryNotifications.toList()
-            unreadCountStateFlow.value = inMemoryNotifications.count { !it.isRead }
+            notificationsStateFlow.value = inMemoryNotifications.filter { it.userId == activeUid }.toList()
+            unreadCountStateFlow.value = notificationsStateFlow.value.count { !it.isRead }
         }
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
                 val values = ContentValues().apply { put("is_read", 1) }
-                db.update("notifications", values, "id = ?", arrayOf(id))
+                db.update("notifications", values, "id = ? AND user_id = ?", arrayOf(id, activeUid.toString()))
             } catch (_: Throwable) {}
         }
         Unit
     }
 
     override suspend fun markAllAsRead() = withContext(Dispatchers.IO) {
+        val activeUid = resolveActiveUserId()
         loadNotificationsFromDbIfNeeded()
         for (i in inMemoryNotifications.indices) {
-            inMemoryNotifications[i] = inMemoryNotifications[i].copy(isRead = true)
+            if (inMemoryNotifications[i].userId == activeUid) {
+                inMemoryNotifications[i] = inMemoryNotifications[i].copy(isRead = true)
+            }
         }
-        notificationsStateFlow.value = inMemoryNotifications.toList()
+        notificationsStateFlow.value = inMemoryNotifications.filter { it.userId == activeUid }.toList()
         unreadCountStateFlow.value = 0
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
                 val values = ContentValues().apply { put("is_read", 1) }
-                db.update("notifications", values, null, null)
+                db.update("notifications", values, "user_id = ?", arrayOf(activeUid.toString()))
             } catch (_: Throwable) {}
         }
         Unit
     }
 
     override suspend fun getUnreadCount(): Int = withContext(Dispatchers.IO) {
+        val activeUid = resolveActiveUserId()
         loadNotificationsFromDbIfNeeded()
-        inMemoryNotifications.count { !it.isRead }
+        inMemoryNotifications.count { it.userId == activeUid && !it.isRead }
     }
 
     override fun getUnreadCountFlow(): kotlinx.coroutines.flow.Flow<Int> {
@@ -2007,27 +2111,29 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
     }
 
     override suspend fun deleteNotification(id: String) = withContext(Dispatchers.IO) {
+        val activeUid = resolveActiveUserId()
         loadNotificationsFromDbIfNeeded()
-        inMemoryNotifications.removeIf { it.id == id }
-        notificationsStateFlow.value = inMemoryNotifications.toList()
-        unreadCountStateFlow.value = inMemoryNotifications.count { !it.isRead }
+        inMemoryNotifications.removeIf { it.id == id && it.userId == activeUid }
+        notificationsStateFlow.value = inMemoryNotifications.filter { it.userId == activeUid }.toList()
+        unreadCountStateFlow.value = notificationsStateFlow.value.count { !it.isRead }
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
-                db.delete("notifications", "id = ?", arrayOf(id))
+                db.delete("notifications", "id = ? AND user_id = ?", arrayOf(id, activeUid.toString()))
             } catch (_: Throwable) {}
         }
         Unit
     }
 
     override suspend fun clearAll() = withContext(Dispatchers.IO) {
-        inMemoryNotifications.clear()
+        val activeUid = resolveActiveUserId()
+        inMemoryNotifications.removeIf { it.userId == activeUid }
         notificationsStateFlow.value = emptyList()
         unreadCountStateFlow.value = 0
         if (hasAndroidContext) {
             try {
                 val db = writableDatabase
-                db.delete("notifications", null, null)
+                db.delete("notifications", "user_id = ?", arrayOf(activeUid.toString()))
             } catch (_: Throwable) {}
         }
         Unit
@@ -2035,7 +2141,7 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
 
     companion object {
         private const val DATABASE_NAME = "synapse_quiz.db"
-        private const val DATABASE_VERSION = 10
+        private const val DATABASE_VERSION = 11
 
         @Volatile
         private var INSTANCE: QuizLocalDatabase? = null
@@ -2107,5 +2213,15 @@ class QuizLocalDatabase private constructor(context: Context?) : SQLiteOpenHelpe
         progressStateFlow.value = emptyList()
         inMemoryStudySessions.clear()
         inMemoryRecords.clear()
+        inMemoryMistakes.clear()
+        inMemoryTasks.clear()
+        inMemoryNotes.clear()
+        inMemorySessions.clear()
+        inMemoryChatMessages.clear()
+        inMemoryNotifications.clear()
+        notificationsStateFlow.value = emptyList()
+        unreadCountStateFlow.value = 0
+        lastLoadedNotificationsUserId = -1
+        isNotificationsLoaded = false
     }
 }
