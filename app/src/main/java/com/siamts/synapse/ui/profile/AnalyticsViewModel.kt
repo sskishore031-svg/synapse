@@ -35,14 +35,41 @@ data class AnalyticsUiState(
 }
 
 class AnalyticsViewModel(
-    private val analyticsRepository: AnalyticsRepository = AnalyticsRepositoryImpl()
+    private val analyticsRepository: AnalyticsRepository = AnalyticsRepositoryImpl(),
+    private val sessionManager: com.siamts.synapse.data.local.SessionManager? = com.siamts.synapse.data.local.SessionManager.getInstanceOrNull()
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(AnalyticsUiState())
     val uiState: StateFlow<AnalyticsUiState> = _uiState.asStateFlow()
 
+    private var lastObservedUserId: Int = -1
+
     init {
         loadAnalytics()
+        observeUserSession()
+    }
+
+    private fun observeUserSession() {
+        val manager = sessionManager ?: com.siamts.synapse.data.local.SessionManager.getInstanceOrNull() ?: return
+        viewModelScope.launch {
+            manager.sessionStateFlow.collect { sessionState ->
+                when (sessionState) {
+                    is com.siamts.synapse.data.local.AuthSessionState.Authenticated -> {
+                        val uid = sessionState.user.id
+                        if (uid > 0 && uid != lastObservedUserId) {
+                            lastObservedUserId = uid
+                            _uiState.update { AnalyticsUiState(isLoading = true) }
+                            loadAnalytics()
+                        }
+                    }
+                    is com.siamts.synapse.data.local.AuthSessionState.Unauthenticated -> {
+                        lastObservedUserId = -1
+                        _uiState.update { AnalyticsUiState() }
+                    }
+                    else -> Unit
+                }
+            }
+        }
     }
 
     fun setTimeFilter(filter: String) {
