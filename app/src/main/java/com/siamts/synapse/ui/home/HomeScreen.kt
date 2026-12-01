@@ -47,6 +47,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -57,9 +58,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.siamts.synapse.ui.components.ObserveResumeSync
 import com.siamts.synapse.data.local.SynapseDatabase
 import com.siamts.synapse.data.remote.RetrofitClient
 import com.siamts.synapse.ui.components.NotificationCenterSheet
+import com.siamts.synapse.ui.components.UserAvatarCircle
 import com.siamts.synapse.ui.theme.BlueAccent
 import com.siamts.synapse.ui.theme.CyanAccent
 import com.siamts.synapse.ui.theme.CyanGlow
@@ -108,8 +111,11 @@ fun HomeScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var showNotificationSheet by remember { mutableStateOf(false) }
 
+    ObserveResumeSync { viewModel.syncFromServer() }
+
     HomeContent(
         uiState = uiState,
+        onRefresh = { viewModel.syncFromServer(isPullToRefresh = true) },
         onToggleTheme = onToggleTheme,
         onNotificationClick = { showNotificationSheet = true },
         onSearchChange = { query -> viewModel.onSearchQueryChanged(query) },
@@ -211,6 +217,7 @@ fun HomeContent(
     onContinueLessonClick: ((String, Int) -> Unit)? = null,
     onToggleTheme: (() -> Unit)? = null,
     onNotificationClick: (() -> Unit)? = null,
+    onRefresh: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val isDark = LocalThemeIsDark.current
@@ -253,7 +260,7 @@ fun HomeContent(
                             .padding(end = 10.dp)
                     ) {
                         Text(
-                            text = "Hello, ${uiState.userName.ifBlank { "Kishore" }}! 👋",
+                            text = "Hello, ${uiState.userName.ifBlank { "Student" }}! 👋",
                             color = headerTextColor,
                             fontSize = if (uiState.userName.length > 15) 18.sp else 22.sp,
                             fontWeight = FontWeight.Bold,
@@ -422,13 +429,19 @@ fun HomeContent(
                 }
             }
 
-            LazyColumn(
+            PullToRefreshBox(
+                isRefreshing = uiState.isRefreshing,
+                onRefresh = onRefresh,
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
+                    .fillMaxWidth(),
             ) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
                 // If Profile Tab selected (index 3), show Student Profile Card with Continue button
                 if (uiState.selectedTab == 3) {
                     item {
@@ -441,39 +454,24 @@ fun HomeContent(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.clickable { onProfileCardClick() }
                                 ) {
-                                    val formattedPhoto = RetrofitClient.resolveImageModel(uiState.profilePhotoUri)
-                                    if (formattedPhoto != null) {
-                                        AsyncImage(
-                                            model = formattedPhoto,
-                                            contentDescription = "Profile Photo",
-                                            modifier = Modifier
-                                                .padding(end = 12.dp)
-                                                .size(52.dp)
-                                                .clip(CircleShape)
-                                                .border(2.dp, Color(0xFFBAE6FD), CircleShape),
-                                            contentScale = ContentScale.Crop
-                                        )
-                                    } else {
-                                        Box(
-                                            modifier = Modifier
-                                                .padding(end = 12.dp)
-                                                .size(52.dp)
-                                                .background(Color(0xFFE0F2FE), CircleShape)
-                                                .border(2.dp, Color(0xFFBAE6FD), CircleShape),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = uiState.userName.firstOrNull()?.uppercase() ?: "K",
-                                                color = Color(0xFF0284C7),
-                                                fontSize = 20.sp,
-                                                fontWeight = FontWeight.Bold,
-                                            )
-                                        }
-                                    }
+                                    UserAvatarCircle(
+                                        photoUri = uiState.profilePhotoUri,
+                                        initials = uiState.userName.firstOrNull()?.uppercase() ?: "K",
+                                        contentDescription = "Profile Photo",
+                                        initialsColor = Color(0xFF0284C7),
+                                        initialsFontSize = 20.sp,
+                                        initialsFontWeight = FontWeight.Bold,
+                                        modifier = Modifier
+                                            .padding(end = 12.dp)
+                                            .size(52.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFFE0F2FE), CircleShape)
+                                            .border(2.dp, Color(0xFFBAE6FD), CircleShape)
+                                    )
 
                                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                         Text(
-                                            text = uiState.userName.ifBlank { "Kishore" },
+                                            text = uiState.userName.ifBlank { "Student" },
                                             color = TextPrimary,
                                             fontSize = 20.sp,
                                             fontWeight = FontWeight.Bold,
@@ -1309,6 +1307,7 @@ fun HomeContent(
                 item {
                     Spacer(modifier = Modifier.height(16.dp))
                 }
+            }
             }
 
 
