@@ -1223,5 +1223,27 @@ class LocalAIEngineTest {
         val purpose = engine.generateResponse("what is the purpose of this app")
         assertFalse("must never say don't have exact answer", purpose.paragraph1.contains("don't have the exact answer"))
         assertTrue("must explain SYNAPSE AI features", purpose.paragraph1.contains("SYNAPSE AI") && purpose.paragraph1.contains("Mistake Vault"))
+
+        for (planQuery in listOf("what to do learn today", "what should i learn today", "what today i learn", "study plan", "guide me today")) {
+            val planResp = engine.generateResponse(planQuery)
+            assertTrue("Query '$planQuery' should return Today's 3-Step Study Plan", planResp.paragraph1.contains("3-Step Study Plan"))
+            assertTrue("Query '$planQuery' should ask which subject to start with", planResp.paragraph1.contains("Which subject do you want to start with today"))
+        }
+
+        for (codeQuery in listOf("python code for addition", "sum code")) {
+            val codeResp = engine.generateResponse(codeQuery)
+            assertFalse("Query '$codeQuery' must NEVER match HTTP Status Codes", codeResp.paragraph1.contains("HTTP Status Codes", ignoreCase = true))
+            assertTrue("Query '$codeQuery' should return addition code", codeResp.paragraph1.contains("a + b"))
+        }
+
+        val noCodeC = engine.generateResponse("what is c programming dont give coding")
+        assertTrue("Should still define C", noCodeC.paragraph1.contains("Dennis Ritchie"))
+        assertFalse("Must omit code block when user says dont give coding", noCodeC.paragraph2.contains("```"))
+
+        for (csQuery in listOf("cs", "computer science")) {
+            val csResp = engine.generateResponse(csQuery)
+            assertTrue("Query '$csQuery' should explain Computer Science", csResp.paragraph1.contains("Computer Science"))
+            assertTrue("Query '$csQuery' should ask which area to explore", csResp.paragraph2.contains("Python, DSA, SQL, OS/CN, or AI"))
+        }
     }
 }

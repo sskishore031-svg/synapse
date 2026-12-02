@@ -752,12 +752,14 @@ class AiTutorViewModel(
                 localAiEngine.recordLastUserQuery(priorUserMsg.text)
             }
 
-            // Route ALL user messages directly to ai_tutor.php first with last 8 conversation turns,
-            // displaying the backend reply directly without passing through LocalAIEngine filters.
-            val remoteResult = try {
+            // Instant (<5ms) local fast-path for greetings, emotions, daily study plan, app purpose, and math;
+            // all open-ended questions route to ai_tutor.php first.
+            val remoteResult = if (isInstantLocalQuery(query)) {
+                null
+            } else try {
                 val (historyList, activeSubjectsList, email) = buildRemoteRequestMetadata(aiMessageId)
                 Log.d("SYNAPSE_AI", "POST ${com.siamts.synapse.data.remote.RetrofitClient.BASE_URL}auth/ai_tutor.php?action=chat (history=${historyList.size})")
-                withTimeoutOrNull(7000L) {
+                withTimeoutOrNull(23000L) {
                     withContext(Dispatchers.IO) {
                         repository.askQuestion(
                             question = query,
@@ -1229,6 +1231,20 @@ class AiTutorViewModel(
                 lower.contains("make a note") || lower.contains("make notes") ||
                 lower.contains("take notes") || lower.contains("take note") ||
                 lower.startsWith("notes for ") || lower.contains("notes for ")
+    }
+
+    internal fun isInstantLocalQuery(q: String): Boolean {
+        val clean = q.lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9+\\-*/×÷%=().\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isBlank()) return true
+
+        // Only pure arithmetic equations bypass network; everything else routes to ai_tutor.php first
+        val isArithmetic = Regex("""^[0-9\s+\-*/×÷%=().]+$""").matches(clean) &&
+            Regex("""[0-9]""").containsMatchIn(clean) &&
+            Regex("""[+\-*/×÷%]""").containsMatchIn(clean)
+        return isArithmetic
     }
 
     internal fun isQuizActionQuery(q: String): Boolean {

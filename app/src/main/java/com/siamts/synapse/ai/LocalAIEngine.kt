@@ -729,6 +729,11 @@ class LocalAIEngine private constructor(context: Context?) {
             )
         }
 
+        checkDailyStudyPlanIntent(normalized)?.let {
+            consecutiveUnclearCount = 0
+            return it
+        }
+
         val howToResp = checkHowToGuideIntent(lowerQuery, normalized)
         if (howToResp != null) {
             consecutiveUnclearCount = 0
@@ -860,6 +865,12 @@ class LocalAIEngine private constructor(context: Context?) {
         if (directQuestionPreResp != null) {
             consecutiveUnclearCount = 0
             return directQuestionPreResp
+        }
+
+        val codeSnippetResp = handleCodeSnippetRequest(query, lowerQuery, normalized)
+        if (codeSnippetResp != null) {
+            consecutiveUnclearCount = 0
+            return codeSnippetResp
         }
 
         // 4C. STAGE 4C: Dynamic SQL Query Generator (Exact Table Extraction & SQL Operations)
@@ -1562,6 +1573,29 @@ class LocalAIEngine private constructor(context: Context?) {
                 isGreeting = false
             )
         }
+    }
+
+    private fun checkDailyStudyPlanIntent(normalized: String): LocalAiResponse? {
+        val isDailyPlan = Regex(
+            """\b(?:what\s+(?:to\s+do\s+|to\s+|should\s+i\s+|do\s+i\s+|can\s+i\s+|today\s+i\s+)?(?:learn|study)\s+today|what\s+today\s+i\s+(?:learn|study)|(?:today\s*s?\s+)?study\s+plan|guide\s+me\s+today)\b"""
+        ).containsMatchIn(normalized)
+        if (!isDailyPlan) return null
+
+        val p1 = "**Today's 3-Step Study Plan** 🎯\n\n" +
+            "1. **Core Concept (10 mins):** Pick one high-impact placement topic—like **Python Lists & Dictionaries**, **SQL Joins**, or **DSA Arrays & Binary Search**.\n" +
+            "2. **Quick Practice (10 mins):** Take a 10-minute timed quiz or review any pending items in your **Mistake Vault**.\n" +
+            "3. **Hands-On Coding (10 mins):** Write one small runnable snippet to lock in the concept.\n\n" +
+            "Which subject do you want to start with today—Python, Java, SQL, or DSA?"
+
+        return LocalAiResponse(
+            paragraph1 = p1,
+            paragraph2 = "",
+            matchedSubject = "Study Plan",
+            matchedChapter = "Daily Mentor",
+            matchedTopic = "Today's 3-Step Study Plan",
+            confidenceScore = 100.0,
+            isGreeting = false
+        )
     }
 
     fun extractProfileNameEdit(query: String): String? {
@@ -3148,11 +3182,22 @@ class LocalAIEngine private constructor(context: Context?) {
             )
         }
 
+        val wantsNoCode = Regex(
+            """\b(?:dont\s+give\s+cod(?:e|ing)|don\s*t\s+give\s+cod(?:e|ing)|do\s+not\s+give\s+cod(?:e|ing)|no\s+cod(?:e|ing)|without\s+cod(?:e|ing)|no\s+example|without\s+example|only\s+definition)\b"""
+        ).containsMatchIn(techClean)
+        val techStripped = techClean
+            .replace(
+                Regex("""\b(?:dont\s+give\s+cod(?:e|ing)|don\s*t\s+give\s+cod(?:e|ing)|do\s+not\s+give\s+cod(?:e|ing)|no\s+cod(?:e|ing)|without\s+cod(?:e|ing)|no\s+example|without\s+example|only\s+definition)\b"""),
+                " "
+            )
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
         val introRegex = Regex(
             "^(?:please\\s+|can you tell me\\s+|tell me\\s+)?(?:what\\s+(?:is|are)|define|explain|meaning\\s+of|tell\\s+me\\s+about|overview\\s+of|intro(?:duction)?\\s+(?:to|of))\\s+(?:an?\\s+|the\\s+)?(.+?)(?:\\s+(?:language|programming\\s+language|programming|coding|lang|concept|in\\s+short|shortly|briefly|with\\s+(?:an?\\s+)?example|sample|program|code))*\\s*\\??$"
         )
-        val candidate = introRegex.find(techClean)?.groupValues?.get(1)?.trim()
-            ?: techClean.replace(
+        val candidate = introRegex.find(techStripped)?.groupValues?.get(1)?.trim()
+            ?: techStripped.replace(
                 Regex("\\s+(?:language|programming\\s+language|programming|lang|overview|basics|introduction|intro|basic\\s+program|sample\\s+program)$"),
                 ""
             ).trim()
@@ -3207,6 +3252,7 @@ class LocalAIEngine private constructor(context: Context?) {
             "network" to "network", "computer network" to "network", "networking" to "network",
             "operating system" to "operating_system", "operating systems" to "operating_system", "os" to "operating_system",
             "compiler" to "compiler",
+            "cs" to "computer_science", "computer science" to "computer_science",
             "quiz" to "quiz"
         )
 
@@ -3488,6 +3534,12 @@ class LocalAIEngine private constructor(context: Context?) {
                 definition = "An **Operating System (OS)** is the core system software (like Linux, Windows, macOS, or Android) that manages hardware resources—CPU scheduling, RAM memory, files, and I/O devices—for apps.",
                 example = "* **Example:**\nWhen you study in SYNAPSE while streaming music, the OS schedules CPU threads for both apps safely in isolated memory."
             ),
+            "computer_science" to OverviewEntry(
+                subject = "Computer Science",
+                topic = "What is Computer Science?",
+                definition = "**Computer Science (CS)** is the study of computation, algorithms, software design, data structures, databases, operating systems, and computer networks—how computers process information and solve real-world problems.",
+                example = "* **Core Areas in SYNAPSE:**\n• **Programming:** Python, C, Java, Kotlin\n• **Problem Solving:** Data Structures & Algorithms (DSA)\n• **Systems & Data:** SQL/DBMS, OS & Computer Networks, AI"
+            ),
             "compiler" to OverviewEntry(
                 subject = "Programming Systems",
                 topic = "What is a Compiler?",
@@ -3513,14 +3565,16 @@ class LocalAIEngine private constructor(context: Context?) {
                 content = "${entry.definition}\n\n${entry.example}"
             )
         )
-        val nextStepPrompt = if (entry.subject.equals("Quiz", ignoreCase = true)) {
-            ""
-        } else {
-            "\n\nWould you like to start from the basics (variables & data types), see another example, or take a quick ${entry.subject} quiz?"
+        val nextStepPrompt = when {
+            entry.subject.equals("Quiz", ignoreCase = true) || entry.subject.equals("Assessment & Practice", ignoreCase = true) -> ""
+            key == "computer_science" -> "\n\nWhich area would you like to explore today—Python, DSA, SQL, OS/CN, or AI?"
+            wantsNoCode -> "\n\nWould you like to go deeper into ${entry.subject} concepts or take a quick ${entry.subject} quiz?"
+            else -> "\n\nWould you like to start from the basics (variables & data types), see another example, or take a quick ${entry.subject} quiz?"
         }
+        val bodyExample = if (wantsNoCode) "" else entry.example
         return LocalAiResponse(
             paragraph1 = entry.definition,
-            paragraph2 = entry.example + nextStepPrompt,
+            paragraph2 = (bodyExample + nextStepPrompt).trim(),
             matchedSubject = entry.subject,
             matchedChapter = null,
             matchedTopic = entry.topic,
@@ -3623,6 +3677,100 @@ class LocalAIEngine private constructor(context: Context?) {
         }
         recordTurn(rawQuery, KnowledgeChunk(chunkId = "benefit_${System.currentTimeMillis()}", subject = "Placement Prep", chapter = "Subject Value", topic = "Why Study", content = p1))
         return LocalAiResponse(p1, "", matchedSubject = "Placement Guidance", matchedChapter = null, matchedTopic = "Subject Value & Advantages", confidenceScore = 98.0)
+    }
+
+    private fun handleCodeSnippetRequest(
+        rawQuery: String,
+        lowerQuery: String,
+        normalized: String
+    ): LocalAiResponse? {
+        if (Regex("""\b(?:dont|don\s*t|do\s+not)\s+give\s+cod(?:e|ing)|\bno\s+cod(?:e|ing)|\bwithout\s+cod(?:e|ing)""").containsMatchIn(normalized)) {
+            return null
+        }
+        if (normalized.contains("two sum")) return null
+        val asksForCode = Regex("""\b(?:code|program|snippet|write|implement)\b""").containsMatchIn(normalized)
+        val hasTopic = Regex("""\b(?:addition|add\s+two|sum|fibonacci|factorial|prime|reverse\s+(?:a\s+)?string|palindrome|binary\s+search|bubble\s+sort)\b""")
+            .containsMatchIn(normalized)
+        if (!hasTopic) return null
+        if (normalized.startsWith("what is ") && !asksForCode) return null
+
+        val lang = when {
+            normalized.contains("java") && !normalized.contains("javascript") -> "java"
+            normalized.contains("kotlin") -> "kotlin"
+            Regex("""\b(?:in\s+c|c\s+code|c\s+program|c\s+language)\b""").containsMatchIn(normalized) -> "c"
+            else -> "python"
+        }
+
+        val (title, explanation, code) = when {
+            Regex("""\b(?:addition|add\s+two|sum)\b""").containsMatchIn(normalized) -> when (lang) {
+                "java" -> Triple(
+                    "Addition of Two Numbers in Java",
+                    "Here is a clean Java program to add two numbers using `+`:",
+                    "```java\npublic class Main {\n    public static void main(String[] args) {\n        int a = 10, b = 20;\n        System.out.println(\"Sum = \" + (a + b));\n    }\n}\n```"
+                )
+                "c" -> Triple(
+                    "Addition of Two Numbers in C",
+                    "Here is a clean C program to add two integers:",
+                    "```c\n#include <stdio.h>\n\nint main() {\n    int a = 10, b = 20;\n    printf(\"Sum = %d\\n\", a + b);\n    return 0;\n}\n```"
+                )
+                "kotlin" -> Triple(
+                    "Addition of Two Numbers in Kotlin",
+                    "Here is a concise Kotlin snippet to add two numbers:",
+                    "```kotlin\nfun main() {\n    val a = 10\n    val b = 20\n    println(\"Sum = \${a + b}\")\n}\n```"
+                )
+                else -> Triple(
+                    "Addition of Two Numbers in Python",
+                    "Here is a clean Python snippet to add two numbers:",
+                    "```python\na = 10\nb = 20\nprint(\"Sum =\", a + b)\n```"
+                )
+            }
+            normalized.contains("fibonacci") -> Triple(
+                "Fibonacci Series in Python",
+                "Each number is the sum of the previous two (`0, 1, 1, 2, 3, 5...`):",
+                "```python\na, b = 0, 1\nfor _ in range(7):\n    print(a, end=\" \")\n    a, b = b, a + b\n```"
+            )
+            normalized.contains("factorial") -> Triple(
+                "Factorial in Python",
+                "Multiplies integers from `1` up to `n` (`5! = 120`):",
+                "```python\ndef factorial(n):\n    res = 1\n    for i in range(2, n + 1):\n        res *= i\n    return res\n\nprint(factorial(5))  # 120\n```"
+            )
+            normalized.contains("prime") -> Triple(
+                "Prime Number Check in Python",
+                "Checks divisibility only up to √n for `O(√n)` time:",
+                "```python\ndef is_prime(n):\n    if n < 2:\n        return False\n    for i in range(2, int(n ** 0.5) + 1):\n        if n % i == 0:\n            return False\n    return True\n\nprint(is_prime(17))  # True\n```"
+            )
+            normalized.contains("reverse") && normalized.contains("string") -> Triple(
+                "Reverse a String in Python",
+                "Python slicing `[::-1]` reverses a string cleanly in one line:",
+                "```python\ntext = \"SYNAPSE\"\nprint(text[::-1])  # ESPANYS\n```"
+            )
+            normalized.contains("palindrome") -> Triple(
+                "Palindrome Check in Python",
+                "Compares the string against its reverse (`s == s[::-1]`):",
+                "```python\ns = \"madam\"\nprint(s == s[::-1])  # True\n```"
+            )
+            normalized.contains("binary search") -> Triple(
+                "Binary Search in Python",
+                "Repeatedly halves a sorted list to find `target` in `O(log n)` time:",
+                "```python\ndef binary_search(arr, target):\n    lo, hi = 0, len(arr) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if arr[mid] == target: return mid\n        elif arr[mid] < target: lo = mid + 1\n        else: hi = mid - 1\n    return -1\n```"
+            )
+            else -> Triple(
+                "Bubble Sort in Python",
+                "Swaps adjacent out-of-order elements until the list is sorted:",
+                "```python\narr = [5, 2, 9, 1]\nfor i in range(len(arr)):\n    for j in range(len(arr) - i - 1):\n        if arr[j] > arr[j + 1]:\n            arr[j], arr[j + 1] = arr[j + 1], arr[j]\nprint(arr)\n```"
+            )
+        }
+
+        val p1 = "$explanation\n\n$code\n\nWould you like me to explain it line by line, take user input with `input()`, or show another example?"
+        recordTurn(rawQuery, KnowledgeChunk(chunkId = "code_${System.currentTimeMillis()}", subject = "Coding Logic", chapter = "Programs", topic = title, content = p1))
+        return LocalAiResponse(
+            paragraph1 = p1,
+            paragraph2 = "",
+            matchedSubject = "Coding Logic",
+            matchedChapter = "Programs",
+            matchedTopic = title,
+            confidenceScore = 100.0
+        )
     }
 
     private fun hasExplicitContextPronoun(lowerQuery: String): Boolean {
@@ -5334,7 +5482,14 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
 
         if (validTokens.isEmpty()) return 0.0
 
-        val conceptTokens = validTokens.filter { !genericSubjectWords.contains(it) }
+        val genericCodeQueryWords = setOf(
+            "code", "codes", "program", "programs", "example", "examples", "snippet",
+            "addition", "multiplication", "subtraction", "division", "multiply", "subtract", "divide", "sum", "write", "give"
+        )
+        val hasHttpDomainHint = cleanQuery.contains("http") || cleanQuery.contains("status") || cleanQuery.contains("auth") || cleanQuery.contains("header")
+        val conceptTokens = validTokens.filter {
+            !genericSubjectWords.contains(it) && (hasHttpDomainHint || !genericCodeQueryWords.contains(it))
+        }
         val subjectTokens = validTokens.filter { genericSubjectWords.contains(it) }
 
         // Normalization & Stemming of Chunk Fields
