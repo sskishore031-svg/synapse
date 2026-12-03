@@ -1245,5 +1245,23 @@ class LocalAIEngineTest {
             assertTrue("Query '$csQuery' should explain Computer Science", csResp.paragraph1.contains("Computer Science"))
             assertTrue("Query '$csQuery' should ask which area to explore", csResp.paragraph2.contains("Python, DSA, SQL, OS/CN, or AI"))
         }
+
+        val pyQuestions = engine.generateResponse("i want some python questions")
+        assertTrue("Should return 5 numbered Python questions", pyQuestions.paragraph1.contains("5 high-yield **Python**") && pyQuestions.paragraph1.contains("5."))
+        assertTrue("Should include follow-up prompt", pyQuestions.paragraph1.contains("timed Python quiz"))
+
+        val moreQuestions = engine.generateResponse("give me some more questions")
+        assertTrue("Follow-up should continue with Python questions", moreQuestions.paragraph1.contains("5 high-yield **Python**"))
+
+        for (qPrompt in listOf(
+            "give me java questions", "sql interview questions", "c programming questions",
+            "ai questions", "dsa questions", "os questions", "cn questions", "aptitude questions", "hr questions"
+        )) {
+            val resp = engine.generateResponse(qPrompt)
+            assertTrue("Query '$qPrompt' should return 5 numbered questions", resp.paragraph1.contains("1.") && resp.paragraph1.contains("5."))
+        }
+
+        val mixedQuestions = engine.generateResponse("give me some questions")
+        assertTrue("Mixed questions should return 5 top placement questions", mixedQuestions.paragraph1.contains("5 top placement questions") && mixedQuestions.paragraph1.contains("5."))
     }
 }

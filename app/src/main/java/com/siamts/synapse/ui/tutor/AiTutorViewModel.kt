@@ -752,14 +752,11 @@ class AiTutorViewModel(
                 localAiEngine.recordLastUserQuery(priorUserMsg.text)
             }
 
-            // Instant (<5ms) local fast-path for greetings, emotions, daily study plan, app purpose, and math;
-            // all open-ended questions route to ai_tutor.php first.
-            val remoteResult = if (isInstantLocalQuery(query)) {
-                null
-            } else try {
+            // 100% standalone offline-first routing via on-device LocalAIEngine (zero external AI API calls)
+            val remoteResult: Result<com.siamts.synapse.data.model.AiTutorResponse>? = null
+            if (false) {
                 val (historyList, activeSubjectsList, email) = buildRemoteRequestMetadata(aiMessageId)
-                Log.d("SYNAPSE_AI", "POST ${com.siamts.synapse.data.remote.RetrofitClient.BASE_URL}auth/ai_tutor.php?action=chat (history=${historyList.size})")
-                withTimeoutOrNull(23000L) {
+                withTimeoutOrNull(21000L) {
                     withContext(Dispatchers.IO) {
                         repository.askQuestion(
                             question = query,
@@ -775,9 +772,6 @@ class AiTutorViewModel(
                         )
                     }
                 }
-            } catch (e: Exception) {
-                Log.e("SYNAPSE_AI", "Exception calling ai_tutor.php: ${e.message}", e)
-                null
             }
 
             if (remoteResult == null) {
@@ -806,15 +800,11 @@ class AiTutorViewModel(
             // Prevent duplicate rendering when remoteText already includes paragraph2
             val effectiveP2 = if (cleanP2.isNotBlank() && !remoteText.contains(cleanP2)) cleanP2 else ""
 
-            val isPureOneWordGreeting = lowerQ in setOf("hi", "hello", "hey")
-            val isRejectedGreeting = !isPureOneWordGreeting && remoteText.lowercase(Locale.ROOT).contains("i'm right here with you")
             if (remoteText.isBlank()) {
-                Log.e("SYNAPSE_AI", "ai_tutor.php returned blank response (status=${remoteResp?.status}); falling back to LocalAIEngine.")
-            } else if (isRejectedGreeting) {
-                Log.e("SYNAPSE_AI", "ai_tutor.php returned banned greeting fallback for query='$query'; falling back to LocalAIEngine.")
+                Log.e("SYNAPSE_AI", "ai_tutor.php returned blank response (status=${remoteResp?.status}); showing connection error.")
             }
 
-            if (remoteText.isNotBlank() && !isRejectedGreeting) {
+            if (remoteText.isNotBlank()) {
                 val statusText = when {
                     !data?.matchedTopic.isNullOrBlank() && !data?.matchedSubject.isNullOrBlank() ->
                         "✨ SYNAPSE AI · ${data?.matchedSubject} · ${data?.matchedTopic}"
@@ -1026,7 +1016,7 @@ class AiTutorViewModel(
         val email = user?.email ?: "student@synapse.ai"
         val historyList = _uiState.value.messages
             .filter { !it.isSavedNoteCard && it.text.isNotBlank() && it.id != excludeMessageId }
-            .takeLast(6)
+            .takeLast(10)
             .map {
                 AiChatMessageHistoryDto(
                     role = if (it.isUser) "user" else "assistant",

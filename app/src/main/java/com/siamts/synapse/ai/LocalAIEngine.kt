@@ -873,6 +873,12 @@ class LocalAIEngine private constructor(context: Context?) {
             return codeSnippetResp
         }
 
+        val practiceQuestionsResp = checkPracticeQuestionsIntent(query, lowerQuery, normalized)
+        if (practiceQuestionsResp != null) {
+            consecutiveUnclearCount = 0
+            return practiceQuestionsResp
+        }
+
         // 4C. STAGE 4C: Dynamic SQL Query Generator (Exact Table Extraction & SQL Operations)
         val dynamicSqlResp = checkDynamicSqlQueryIntent(query, normalized)
         if (dynamicSqlResp != null) {
@@ -3679,6 +3685,222 @@ class LocalAIEngine private constructor(context: Context?) {
         return LocalAiResponse(p1, "", matchedSubject = "Placement Guidance", matchedChapter = null, matchedTopic = "Subject Value & Advantages", confidenceScore = 98.0)
     }
 
+    private fun checkPracticeQuestionsIntent(
+        rawQuery: String,
+        lowerQuery: String,
+        normalized: String
+    ): LocalAiResponse? {
+        val hasQuestionKeyword = Regex("""\b(?:question|questions|interview|viva|practice|mcq|mcqs)\b""")
+            .containsMatchIn(normalized)
+        if (!hasQuestionKeyword) return null
+
+        // Preserve context follow-ups ("interview questions on this") and definitional framework questions ("what is the star behavioral interview framework")
+        if (Regex("""\b(?:on\s+this|about\s+this|on\s+it|about\s+it)\b""").containsMatchIn(normalized)) return null
+        if (Regex("""^(?:what\s+is|explain|define)\b""").containsMatchIn(normalized) &&
+            !Regex("""\b(?:questions|viva|mcq|mcqs)\b""").containsMatchIn(normalized)
+        ) {
+            return null
+        }
+
+        val banks: Map<String, Pair<String, List<Pair<String, String>>>> = mapOf(
+            "python" to ("Python" to listOf(
+                "What is the difference between a `list` and a `tuple`?" to "`list` is mutable (`[]`) and dynamically resized, while `tuple` is immutable (`()`), faster, and can be used as a dictionary key.",
+                "How do `is` and `==` differ in Python?" to "`==` compares values (equality), whereas `is` checks whether two variables point to the exact same object in memory.",
+                "What is the Global Interpreter Lock (GIL)?" to "The GIL is a mutex in CPython that allows only one thread to execute Python bytecode at a time; use `multiprocessing` for CPU-bound parallelism.",
+                "What are `*args` and `**kwargs`?" to "`*args` collects extra positional arguments as a tuple, and `**kwargs` collects extra keyword arguments as a dictionary.",
+                "What is a Python decorator?" to "A decorator is a higher-order function that wraps another function to add behavior (like logging or auth) without modifying its source code.",
+                "How do generators (`yield`) save memory?" to "Generators compute and yield one item at a time lazily instead of storing the entire sequence in memory like a list.",
+                "What is the difference between shallow copy and deep copy?" to "`copy.copy()` duplicates only the outer container (sharing nested objects), while `copy.deepcopy()` recursively clones all nested objects.",
+                "How does a Python dictionary achieve `O(1)` average lookup?" to "Dictionaries use hash tables that map keys via `hash(key)` directly to bucket indices.",
+                "What is list comprehension and when should you use it?" to "List comprehension (`[x*x for x in nums if x > 0]`) builds lists concisely and faster than manual `for` + `append()` loops.",
+                "What is the purpose of `try / except / finally`?" to "`try` runs risky code, `except` handles specific errors cleanly, and `finally` always runs for cleanup (like closing files)."
+            )),
+            "java" to ("Java" to listOf(
+                "What is the difference between JDK, JRE, and JVM?" to "JVM executes bytecode, JRE = JVM + runtime libraries, and JDK = JRE + compiler (`javac`) and developer tools.",
+                "Why are `String` objects immutable in Java?" to "Immutability makes the String Pool safe, guarantees thread-safety, and prevents hashcode changes when used as `HashMap` keys.",
+                "How does `==` differ from `.equals()` in Java?" to "`==` compares object references (memory addresses), while `.equals()` compares logical content (when overridden).",
+                "How does `HashMap` work internally?" to "It stores key-value `Node` buckets using `hashCode()`, and resolves collisions with linked lists or balanced red-black trees (Java 8+).",
+                "What is the difference between an `abstract class` and an `interface`?" to "An abstract class can hold state and constructors (single inheritance), while an interface defines a contract supporting multiple implementation.",
+                "Compare `ArrayList` and `LinkedList`." to "`ArrayList` offers `O(1)` random access via a backing array; `LinkedList` offers `O(1)` insertion/deletion at known nodes but `O(n)` indexing.",
+                "What is the difference between `final`, `finally`, and `finalize`?" to "`final` restricts inheritance/modification, `finally` always executes after `try/catch`, and `finalize()` was the legacy pre-GC hook.",
+                "How do you create a thread in Java, and which way is preferred?" to "Extend `Thread` or implement `Runnable`/`Callable`; implementing `Runnable` is preferred because Java supports single class inheritance.",
+                "What does the `static` keyword mean in Java?" to "`static` members belong to the class itself rather than any instance, so they are shared across all objects.",
+                "What is the difference between checked and unchecked exceptions?" to "Checked exceptions (`IOException`) must be handled or declared at compile time; unchecked exceptions (`NullPointerException`) occur at runtime."
+            )),
+            "c_cpp" to ("C / C++" to listOf(
+                "What is a pointer and how does `&` differ from `*`?" to "A pointer stores a memory address; `&` gets a variable's address, and `*` dereferences the value at that address.",
+                "What is the difference between `malloc()` and `calloc()`?" to "`malloc(bytes)` allocates uninitialized memory, whereas `calloc(n, size)` allocates zero-initialized memory.",
+                "How does a `struct` differ from a `union` in C?" to "In a `struct`, every member gets separate memory; in a `union`, all members share the same memory location (size = largest member).",
+                "What is the difference between call by value and call by reference?" to "Call by value passes a copy (original unchanged); call by reference/pointer passes the address so changes affect the original.",
+                "What is a dangling pointer?" to "A pointer still referencing memory that has already been freed (`free()`/`delete`); set it to `NULL`/`nullptr` after freeing.",
+                "What does `static` do inside a C function?" to "A `static` local variable retains its value across multiple function calls and lives for the entire program lifetime.",
+                "Compare Stack vs Heap memory." to "Stack is fast, fixed-size, and auto-managed for local variables; Heap is larger, manually managed (`malloc`/`new`), and slower.",
+                "What is the difference between `#define` and `const`?" to "`#define` is a preprocessor text substitution without type checking; `const` is a typed, scoped variable enforced by the compiler.",
+                "What is a `virtual` function in C++?" to "A `virtual` function enables runtime polymorphism (dynamic dispatch) via a vtable so derived overrides are called through base pointers.",
+                "What causes a segmentation fault?" to "Accessing invalid or unowned memory—such as dereferencing a `NULL` pointer, out-of-bounds array access, or stack overflow."
+            )),
+            "sql" to ("SQL & DBMS" to listOf(
+                "What is the difference between `WHERE` and `HAVING`?" to "`WHERE` filters individual rows before grouping, whereas `HAVING` filters grouped results after `GROUP BY`.",
+                "Compare `INNER JOIN` and `LEFT JOIN`." to "`INNER JOIN` returns only matching rows from both tables; `LEFT JOIN` keeps all left-table rows with `NULL`s when no right match exists.",
+                "What is the difference between `DELETE`, `TRUNCATE`, and `DROP`?" to "`DELETE` removes selected rows (logged/rollbackable), `TRUNCATE` removes all rows fast, and `DROP` deletes the entire table schema.",
+                "What are the ACID properties in DBMS?" to "**Atomicity** (all or nothing), **Consistency** (valid state), **Isolation** (concurrent safety), and **Durability** (persisted after commit).",
+                "Primary Key vs Unique Key?" to "A table has only one Primary Key (cannot be `NULL`), while it can have multiple Unique Keys (which may allow `NULL`).",
+                "What is database Normalization (1NF, 2NF, 3NF)?" to "Organizing tables to reduce redundancy: 1NF (atomic values), 2NF (no partial dependencies), 3NF (no transitive dependencies).",
+                "What is the difference between `UNION` and `UNION ALL`?" to "`UNION` removes duplicate rows (slower due to sorting), while `UNION ALL` keeps all rows including duplicates.",
+                "How does an Index speed up SQL queries?" to "An index (usually a B-Tree) avoids full-table scans by jumping directly to row locations, trading extra write/storage cost for fast reads.",
+                "What is a Foreign Key?" to "A column referencing a Primary/Unique key in another table to enforce referential integrity.",
+                "What is the difference between a Subquery and a CTE (`WITH`)?" to "A CTE defines a named temporary result set using `WITH`, improving readability and enabling recursive queries over nested subqueries."
+            )),
+            "ai_ml" to ("AI & Machine Learning" to listOf(
+                "Supervised vs Unsupervised Learning?" to "Supervised learns from labeled input-output pairs (classification/regression); Unsupervised discovers hidden patterns in unlabeled data (clustering/PCA).",
+                "What is Overfitting and how do you prevent it?" to "Overfitting happens when a model memorizes training noise and fails on new data; prevent it with regularization, dropout, more data, or cross-validation.",
+                "Explain the Bias-Variance tradeoff." to "High bias causes underfitting (too simple); high variance causes overfitting (too sensitive). Good models balance both for lowest test error.",
+                "Precision vs Recall?" to "Precision = true positives / all predicted positives; Recall = true positives / all actual positives. F1-score is their harmonic mean.",
+                "How does Gradient Descent work?" to "It iteratively updates model weights in the opposite direction of the loss gradient (`w = w - lr * ∇L`) to minimize error.",
+                "Why do neural networks need non-linear activation functions (ReLU, Sigmoid)?" to "Without non-linearity, stacked layers collapse into a single linear transformation unable to learn complex patterns.",
+                "What is Self-Attention in Transformers?" to "Self-attention lets every token weigh its relevance to every other token in a sequence simultaneously, capturing long-range context.",
+                "Compare RAG (Retrieval-Augmented Generation) vs Fine-Tuning." to "RAG injects fresh external knowledge at query time without retraining, whereas Fine-Tuning updates model weights for style or domain tasks.",
+                "Why split data into Train, Validation, and Test sets?" to "Train fits weights, Validation tunes hyperparameters, and Test gives an unbiased final evaluation on unseen data.",
+                "CNN vs RNN—when is each used?" to "CNNs excel at spatial/grid data like images; RNNs (and Transformers) handle sequential data like text and time series."
+            )),
+            "dsa" to ("Data Structures & Algorithms" to listOf(
+                "Compare Array vs Linked List." to "Arrays have `O(1)` random access and contiguous memory; Linked Lists have `O(1)` insertion/deletion at known nodes and dynamic size.",
+                "Stack vs Queue?" to "Stack is LIFO (Last-In, First-Out: `push`/`pop`); Queue is FIFO (First-In, First-Out: `enqueue`/`dequeue`).",
+                "What is the time complexity of Binary Search and its prerequisite?" to "`O(log n)` time (`O(1)` space), and the input array must be sorted.",
+                "Compare BFS vs DFS." to "BFS uses a Queue to explore level-by-level (finds shortest unweighted path); DFS uses a Stack/recursion to explore depth-first.",
+                "Merge Sort vs Quick Sort?" to "Merge Sort guarantees `O(n log n)` worst-case time (stable, `O(n)` space); Quick Sort is `O(n log n)` average in-place but `O(n²)` worst-case.",
+                "How does Dynamic Programming differ from Divide & Conquer?" to "DP solves overlapping subproblems once and caches results (memoization/tabulation), whereas Divide & Conquer solves independent subproblems.",
+                "What is a Binary Search Tree (BST) invariant?" to "For every node, all left-subtree values are smaller and all right-subtree values are larger, enabling `O(log n)` average search.",
+                "How do you detect a cycle in a Linked List in `O(1)` space?" to "Use Floyd's Tortoise and Hare algorithm with slow (`+1`) and fast (`+2`) pointers—if they meet, a cycle exists.",
+                "What is a Heap / Priority Queue used for?" to "A binary heap gives `O(1)` access to the min/max element and `O(log n)` insert/remove, ideal for Dijkstra's and Top-K problems.",
+                "How are Hash Table collisions handled?" to "Using **Separate Chaining** (linked lists/buckets per slot) or **Open Addressing** (linear/quadratic probing)."
+            )),
+            "os" to ("Operating Systems" to listOf(
+                "Process vs Thread?" to "A Process has its own isolated memory space; Threads share the same process heap/code while keeping separate stacks and registers.",
+                "What are the 4 Coffman conditions for Deadlock?" to "Mutual Exclusion, Hold and Wait, No Preemption, and Circular Wait—breaking any one prevents deadlock.",
+                "What is Virtual Memory and a Page Fault?" to "Virtual memory maps program addresses to physical RAM + disk; a Page Fault occurs when a needed page isn't currently in RAM.",
+                "Compare Mutex vs Semaphore." to "A Mutex enforces strict ownership (only the locking thread unlocks); a Semaphore is a signaling counter allowing up to `N` threads.",
+                "Paging vs Segmentation?" to "Paging splits memory into fixed-size pages (avoids external fragmentation); Segmentation splits memory into variable logical units (code, stack).",
+                "What is Context Switching?" to "Saving the CPU state (registers, PC) of the current process/thread and loading another's so multitasking works.",
+                "Compare Round Robin vs Shortest Job First (SJF) scheduling." to "Round Robin gives each process a fair fixed time quantum (great responsiveness); SJF minimizes average waiting time.",
+                "What is Thrashing?" to "When the OS spends more time swapping pages between RAM and disk than executing instructions due to insufficient physical memory.",
+                "Kernel Mode vs User Mode?" to "User mode restricts direct hardware access for safety; Kernel mode has full privileged access via system calls.",
+                "What is a Race Condition?" to "A concurrency bug where the outcome depends on the unpredictable timing of multiple threads reading/writing shared data."
+            )),
+            "cn" to ("Computer Networks" to listOf(
+                "Name the 7 layers of the OSI model." to "Physical, Data Link, Network, Transport, Session, Presentation, Application.",
+                "Compare TCP vs UDP." to "TCP is connection-oriented, reliable, and ordered (HTTP, SSH); UDP is connectionless, faster, and lightweight (streaming, DNS, gaming).",
+                "How does the TCP 3-Way Handshake work?" to "Client sends `SYN` → Server replies `SYN-ACK` → Client sends `ACK` to establish a reliable session.",
+                "HTTP vs HTTPS?" to "HTTPS wraps HTTP inside TLS/SSL encryption, ensuring confidentiality, integrity, and server authentication via certificates.",
+                "What is the difference between an IP address and a MAC address?" to "IP (Layer 3) is a logical, routable network address; MAC (Layer 2) is a permanent physical hardware identifier on a LAN.",
+                "What does DNS do?" to "Domain Name System translates human-readable domain names (like `google.com`) into routable IP addresses.",
+                "What is ARP (Address Resolution Protocol)?" to "ARP resolves a known local IPv4 address into its corresponding physical MAC address on a LAN.",
+                "What is Subnetting / CIDR?" to "Dividing a large IP network into smaller subnets using a prefix mask (e.g., `/24`) to improve routing efficiency and security.",
+                "Firewall vs Proxy Server?" to "A Firewall filters/blocks network traffic by rules/ports; a Proxy acts as an intermediary forwarding requests on behalf of clients.",
+                "What is a Load Balancer?" to "Distributes incoming client traffic across multiple backend servers to improve availability, throughput, and fault tolerance."
+            )),
+            "aptitude" to ("Aptitude & Reasoning" to listOf(
+                "Time & Work: If A finishes a job in 10 days and B in 15 days, how long together?" to "Combined rate = `1/10 + 1/15 = 5/30 = 1/6` per day, so together they finish in **6 days**.",
+                "Speed: A car travels 60 km/h going and 40 km/h returning. What is the average speed?" to "Harmonic mean: `2 × 60 × 40 / (60 + 40) = 4800 / 100` = **48 km/h** (not 50!).",
+                "Percentages: A price rises 20% then drops 20%. What is the net change?" to "Successive change formula `a + b + ab/100 = 20 - 20 - 400/100` = **-4% (4% decrease)**.",
+                "Profit & Loss: Cost Price = ₹800, Selling Price = ₹920. Find profit %." to "Profit = `120`; Profit % = `(120 / 800) × 100` = **15%**.",
+                "Simple vs Compound Interest: ₹10,000 at 10% for 2 years—what is the difference?" to "CI − SI for 2 years = `P × (r/100)² = 10000 × 0.01` = **₹100**.",
+                "Permutations vs Combinations: When do you use `nPr` vs `nCr`?" to "Use `nPr` when **order matters** (arrangements/passwords); use `nCr` when **order doesn't matter** (committees/selections).",
+                "Probability: What is the chance of getting at least one Head in 2 coin tosses?" to "`1 - P(TT) = 1 - 1/4` = **3/4 (75%)**.",
+                "Ratio: If `A:B = 2:3` and `B:C = 4:5`, find `A:B:C`." to "Equalize `B` (LCM of 3 and 4 = 12): `A:B:C` = **8 : 12 : 15**.",
+                "Boats & Streams: Boat speed = 12 km/h, stream = 3 km/h. Find downstream & upstream speed." to "Downstream = `12 + 3 = 15 km/h`; Upstream = `12 - 3 = 9 km/h`.",
+                "Clocks: What is the angle between hour and minute hands at 3:30?" to "`|30H - 5.5M| = |30(3) - 5.5(30)| = |90 - 165|` = **75°**."
+            )),
+            "hr" to ("HR & Behavioral" to listOf(
+                "How should you answer 'Tell me about yourself'?" to "Use Present-Past-Future: current degree/skills → 1 key project or achievement → why you're excited for this role (under 60 seconds).",
+                "What is the STAR method for behavioral questions?" to "Structure stories as **Situation** → **Task** → **Action** (your specific steps) → **Result** (measurable outcome).",
+                "How do you answer 'What is your biggest weakness?'" to "Pick a real, non-fatal skill gap (e.g., over-detailing docs) and immediately show concrete steps you take to improve it.",
+                "How do you handle conflict in a team project?" to "Listen actively, focus objectively on project goals/data rather than ego, and propose a testable compromise.",
+                "Why should we hire you?" to "Connect your proven technical skills + problem-solving mindset directly to the company's tech stack and fast-learning needs.",
+                "Describe a time you failed and what you learned." to "Own the mistake honestly without blaming others, explain the root fix, and show how it improved your process.",
+                "Where do you see yourself in 3–5 years?" to "Show ambition aligned with growth: mastering core engineering craft, mentoring juniors, and owning impactful systems.",
+                "How do you handle tight deadlines or exam pressure?" to "Break work into prioritized milestones, tackle high-impact tasks first, and communicate early if blockers arise.",
+                "Tell me about a challenging project you built." to "Highlight the hardest technical bottleneck, your debugging/architecture choice, and the final result.",
+                "What smart questions can you ask the interviewer at the end?" to "Ask about team engineering practices, onboarding expectations in the first 90 days, or upcoming technical challenges."
+            ))
+        )
+
+        val contextBlob = synchronized(contextHistory) {
+            contextHistory.takeLast(3).joinToString(" ") { "${it.userQuery} ${it.matchedSubject} ${it.matchedTopic}" }.lowercase(Locale.ROOT)
+        }
+
+        fun detectSubjectKey(text: String): String? = when {
+            Regex("""\b(?:python|py)\b""").containsMatchIn(text) -> "python"
+            Regex("""\b(?:java|jvm|spring)\b""").containsMatchIn(text) && !text.contains("javascript") -> "java"
+            Regex("""\b(?:c\+\+|cpp|c\s+programming|pointers?)\b""").containsMatchIn(text) ||
+                Regex("""\bc\b""").containsMatchIn(text) -> "c_cpp"
+            Regex("""\b(?:sql|dbms|database|databases|mysql|rdbms)\b""").containsMatchIn(text) -> "sql"
+            Regex("""\b(?:ai|artificial\s+intelligence|ml|machine\s+learning|deep\s+learning)\b""").containsMatchIn(text) -> "ai_ml"
+            Regex("""\b(?:dsa|data\s+structures?|algorithms?|arrays?|trees?|graphs?)\b""").containsMatchIn(text) -> "dsa"
+            Regex("""\b(?:os|operating\s+systems?|deadlock|process|threads?)\b""").containsMatchIn(text) -> "os"
+            Regex("""\b(?:cn|networks?|networking|tcp|osi|mac)\b""").containsMatchIn(text) -> "cn"
+            Regex("""\b(?:aptitude|quant|quantitative|reasoning|math)\b""").containsMatchIn(text) -> "aptitude"
+            Regex("""\b(?:hr|behavioral|self\s+intro)\b""").containsMatchIn(text) -> "hr"
+            else -> null
+        }
+
+        val subjectKey = detectSubjectKey(normalized)
+            ?: if (Regex("""\b(?:more|another|next)\b""").containsMatchIn(normalized)) detectSubjectKey(contextBlob) else null
+
+        val p1 = if (subjectKey != null) {
+            val (subjectLabel, bank) = banks.getValue(subjectKey)
+            val sampled = bank.shuffled().take(5)
+            buildString {
+                appendLine("Here are 5 high-yield **$subjectLabel** placement & interview questions:")
+                appendLine()
+                sampled.forEachIndexed { idx, (qText, ansText) ->
+                    appendLine("${idx + 1}. **$qText**")
+                    appendLine("   $ansText")
+                    if (idx < sampled.lastIndex) appendLine()
+                }
+                appendLine()
+                append("Want 5 more $subjectLabel questions, a deep-dive explanation on any of these, or a 10-minute timed $subjectLabel quiz?")
+            }
+        } else {
+            val mixedSubjects = listOf("python", "sql", "dsa", "os", "aptitude")
+            val mixedSample = mixedSubjects.map { key ->
+                val (label, bank) = banks.getValue(key)
+                label to bank.random()
+            }
+            buildString {
+                appendLine("Here are 5 top placement questions across core subjects:")
+                appendLine()
+                mixedSample.forEachIndexed { idx, (label, qa) ->
+                    appendLine("${idx + 1}. **[$label] ${qa.first}**")
+                    appendLine("   ${qa.second}")
+                    if (idx < mixedSample.lastIndex) appendLine()
+                }
+                appendLine()
+                append("Which subject would you like to drill deeper into—Python, Java, C/C++, SQL, DSA, OS, CN, AI, Aptitude, or HR?")
+            }
+        }
+
+        val resolvedSubject = subjectKey?.let { banks.getValue(it).first } ?: "Placement Prep"
+        recordTurn(
+            rawQuery,
+            KnowledgeChunk(
+                chunkId = "questions_${System.currentTimeMillis()}",
+                subject = resolvedSubject,
+                chapter = "Practice Questions",
+                topic = "$resolvedSubject Questions",
+                content = p1
+            )
+        )
+        return LocalAiResponse(
+            paragraph1 = p1,
+            paragraph2 = "",
+            matchedSubject = resolvedSubject,
+            matchedChapter = "Practice Questions",
+            matchedTopic = "$resolvedSubject Questions",
+            confidenceScore = 100.0
+        )
+    }
+
     private fun handleCodeSnippetRequest(
         rawQuery: String,
         lowerQuery: String,
@@ -6291,28 +6513,7 @@ print("First unique in 'swiss':", first_unique_char("swiss"))  # 'w'
         val domainDetails = spec.details
         val domainGuidance = spec.analogy
 
-        val p1 = buildString {
-            appendLine("**$domainSubject** · *$domainChapter*")
-            appendLine()
-            appendLine("Here is the core technical breakdown and key engineering invariants for your question:")
-            appendLine()
-            append(domainDetails)
-        }.trim()
-
-        val p2 = buildString {
-            appendLine("#### 🎯 Placement & Interview Tip")
-            append(domainGuidance)
-        }.trim()
-
-        return LocalAiResponse(
-            paragraph1 = p1,
-            paragraph2 = p2,
-            matchedSubject = domainSubject,
-            matchedChapter = domainChapter,
-            matchedTopic = capitalizedTopic,
-            confidenceScore = 90.0,
-            isGreeting = false
-        )
+        return null
     }
 
     /**
