@@ -29,14 +29,14 @@ data class LearningPlanResponse(
 
 interface LearningPlanApi {
 
-    @GET("auth/learning_plan.php")
+    @GET("auth/tasks.php")
     suspend fun getLearningPlan(
         @Query("user_id") userId: Int? = null,
         @Query("email") email: String? = null
     ): Response<LearningPlanResponse>
 
     @FormUrlEncoded
-    @POST("auth/learning_plan.php?action=add")
+    @POST("auth/tasks.php?action=add")
     suspend fun addLearningTask(
         @Field("title") title: String,
         @Field("category") category: String = "Lesson",
@@ -46,7 +46,7 @@ interface LearningPlanApi {
     ): Response<LearningPlanResponse>
 
     @FormUrlEncoded
-    @POST("auth/learning_plan.php?action=toggle")
+    @POST("auth/tasks.php?action=toggle")
     suspend fun toggleLearningTask(
         @Field("task_id") taskId: Long,
         @Field("is_completed") isCompleted: Int,
@@ -55,7 +55,7 @@ interface LearningPlanApi {
     ): Response<LearningPlanResponse>
 
     @FormUrlEncoded
-    @POST("auth/learning_plan.php?action=delete")
+    @POST("auth/tasks.php?action=delete")
     suspend fun deleteLearningTask(
         @Field("task_id") taskId: Long,
         @Field("user_id") userId: Int? = null,

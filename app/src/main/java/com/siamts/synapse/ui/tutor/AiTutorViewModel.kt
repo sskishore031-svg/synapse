@@ -752,11 +752,13 @@ class AiTutorViewModel(
                 localAiEngine.recordLastUserQuery(priorUserMsg.text)
             }
 
-            // 100% standalone offline-first routing via on-device LocalAIEngine (zero external AI API calls)
-            val remoteResult: Result<com.siamts.synapse.data.model.AiTutorResponse>? = null
-            if (false) {
+            // Query ai_tutor.php (backed by local Python RAG) first for study/concept/question queries,
+            // keeping arithmetic instant on-device and falling back seamlessly to LocalAIEngine if offline.
+            val remoteResult = if (isInstantLocalQuery(query)) {
+                null
+            } else try {
                 val (historyList, activeSubjectsList, email) = buildRemoteRequestMetadata(aiMessageId)
-                withTimeoutOrNull(21000L) {
+                withTimeoutOrNull(5000L) {
                     withContext(Dispatchers.IO) {
                         repository.askQuestion(
                             question = query,
@@ -772,6 +774,8 @@ class AiTutorViewModel(
                         )
                     }
                 }
+            } catch (_: Exception) {
+                null
             }
 
             if (remoteResult == null) {
