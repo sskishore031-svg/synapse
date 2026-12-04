@@ -200,8 +200,30 @@ class DashboardViewModel(
                 else -> "Outstanding progress! You're mastering your curriculum."
             }
 
-            // 3. User-created Learning Plan tasks from SQLite table
-            val tasks = try { learningTaskDao.getAllTasks() } catch (_: Throwable) { emptyList() }
+            // 3. User-created Learning Plan tasks synced from MySQL (auth/tasks.php) with SQLite fallback
+            val mgr = sessionManager ?: SessionManager.getInstanceOrNull()
+            val activeUid = mgr?.getUserIdCached()?.takeIf { it > 0 } ?: 1
+            val activeEmail = mgr?.getUserEmailCached()
+            val remoteTasks = try {
+                val resp = learningPlanApi.getLearningPlan(userId = activeUid, email = activeEmail)
+                android.util.Log.d("DashboardViewModel", "tasks.php HTTP=${resp.code()} count=${resp.body()?.tasks?.size ?: 0}")
+                if (resp.isSuccessful && resp.body()?.status == "success") {
+                    resp.body()?.tasks?.map { dto ->
+                        LearningTaskEntity(
+                            id = dto.id.toLongOrNull() ?: 0L,
+                            userId = activeUid,
+                            title = dto.title,
+                            category = dto.category ?: "Lesson",
+                            duration = dto.duration ?: "15 min",
+                            isCompleted = dto.isCompleted
+                        )
+                    }
+                } else null
+            } catch (t: Throwable) {
+                android.util.Log.e("DashboardViewModel", "tasks.php error: ${t.message}")
+                null
+            }
+            val tasks = remoteTasks ?: try { learningTaskDao.getAllTasks() } catch (_: Throwable) { emptyList() }
             val planItems = tasks.map { t ->
                 PlanItem(
                     id = t.id.toString(),

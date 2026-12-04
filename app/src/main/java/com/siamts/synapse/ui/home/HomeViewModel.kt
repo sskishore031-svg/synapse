@@ -200,7 +200,33 @@ class HomeViewModel(
 
     fun loadDailyTasks() {
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val tasks = try { taskDao.getAllTasks() } catch (_: Throwable) { emptyList() }
+            val mgr = sessionManager ?: SessionManager.getInstanceOrNull()
+            val activeUid = mgr?.getUserIdCached()?.takeIf { it > 0 } ?: 1
+            val activeEmail = mgr?.getUserEmailCached()
+
+            val remoteTasks = try {
+                val resp = com.siamts.synapse.data.remote.RetrofitClient.learningPlanApi.getLearningPlan(
+                    userId = activeUid,
+                    email = activeEmail
+                )
+                android.util.Log.d("HomeViewModel", "tasks.php HTTP=${resp.code()} count=${resp.body()?.tasks?.size ?: 0}")
+                if (resp.isSuccessful && resp.body()?.status == "success") {
+                    resp.body()?.tasks?.map { dto ->
+                        com.siamts.synapse.data.local.LearningTaskEntity(
+                            id = dto.id.toLongOrNull() ?: 0L,
+                            userId = activeUid,
+                            title = dto.title,
+                            duration = dto.duration ?: "15 min",
+                            isCompleted = dto.isCompleted
+                        )
+                    }
+                } else null
+            } catch (t: Throwable) {
+                android.util.Log.e("HomeViewModel", "tasks.php error: ${t.message}")
+                null
+            }
+
+            val tasks = remoteTasks ?: try { taskDao.getAllTasks() } catch (_: Throwable) { emptyList() }
             val completedCount = tasks.count { it.isCompleted }
             val goalPct = if (tasks.isNotEmpty()) {
                 ((completedCount.toFloat() / tasks.size.toFloat()) * 100).toInt().coerceIn(0, 100)
