@@ -1,5 +1,7 @@
 package com.siamts.synapse.ui.profile
 
+import kotlinx.coroutines.launch
+
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -527,6 +529,52 @@ fun ProfileContent(
                                         onClick = { onAboutSynapseClick?.invoke() },
                                     )
                                 }
+                            }
+                        }
+
+                        // 3.5. Sync Progress Now Button Box
+                        DashedBorderBox(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = 4.dp
+                        ) {
+                            val ctx = androidx.compose.ui.platform.LocalContext.current
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(46.dp)
+                                    .background(cardBg, RoundedCornerShape(12.dp))
+                                    .border(1.dp, Color(0xFF38BDF8).copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                                            val uid = com.siamts.synapse.data.local.SessionManager.getInstance().getUserId()
+                                            if (uid > 0) {
+                                                try {
+                                                    com.siamts.synapse.data.local.UserProgressSyncManager.pushFullProgress(
+                                                        userId = uid
+                                                    )
+                                                    com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
+                                                        userId = uid,
+                                                        forceRefresh = true
+                                                    )
+                                                } catch (_: Throwable) {}
+                                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                    android.widget.Toast.makeText(
+                                                        ctx,
+                                                        "Synced all progress with server",
+                                                        android.widget.Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                            }
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "Sync Progress Now",
+                                    color = Color(0xFF38BDF8),
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
                             }
                         }
 

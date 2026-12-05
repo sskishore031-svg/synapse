@@ -94,6 +94,10 @@ class HomeViewModel(
                             )
                         }
                         try {
+                            com.siamts.synapse.data.local.UserProgressSyncManager.pushFullProgress(
+                                userId = newUserId,
+                                email = sessionState.user.email
+                            )
                             com.siamts.synapse.data.local.UserProgressSyncManager.pullAndHydrateProgress(
                                 userId = newUserId,
                                 email = sessionState.user.email
